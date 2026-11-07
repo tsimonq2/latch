@@ -89,6 +89,19 @@ target_link_libraries(wayland_test PRIVATE latch_session PkgConfig::WAYLAND_SERV
 latch_warnings(wayland_test)
 add_test(NAME wayland COMMAND wayland_test)
 
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+qt_standard_project_setup()
+
+add_library(latch_ui STATIC src/lock_view.cpp)
+target_link_libraries(latch_ui PUBLIC latch_config latch_session Qt6::Widgets)
+latch_warnings(latch_ui)
+
+add_executable(lock_view_test tests/lock_view_test.cpp)
+target_link_libraries(lock_view_test PRIVATE latch_ui Qt6::Widgets)
+target_include_directories(lock_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(lock_view_test)
+add_test(NAME lock_view COMMAND lock_view_test)
+
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

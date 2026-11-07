@@ -1,0 +1,271 @@
+#include "lock_view.hpp"
+
+#include "contrast.hpp"
+
+#include <QDateTime>
+#include <QFontDatabase>
+#include <QGraphicsOpacityEffect>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPainter>
+#include <QResizeEvent>
+
+#include <algorithm>
+#include <cstring>
+#include <ctime>
+
+namespace latch {
+namespace {
+
+QString strftime_now(const std::string& format, const QDateTime& now)
+{
+    std::tm broken{};
+    const std::time_t seconds = static_cast<std::time_t>(now.toSecsSinceEpoch());
+    localtime_r(&seconds, &broken);
+    char buffer[160] = {};
+    if (strftime(buffer, sizeof buffer, format.c_str(), &broken) == 0) {
+        return {};
+    }
+    return QString::fromLocal8Bit(buffer);
+}
+
+QColor parse_or(const std::string& text, const char* fallback)
+{
+    const auto color = parse_color(text);
+    if (!color) {
+        return QColor(fallback);
+    }
+    return QColor(color->r, color->g, color->b);
+}
+
+} // namespace
+
+LockView::LockView(QWidget* parent)
+    : QWidget(parent)
+{
+    column_ = new QWidget(this);
+    clock_ = new QLabel(column_);
+    date_ = new QLabel(column_);
+    other_ = new QLabel(column_);
+    field_ = new QLineEdit(column_);
+    fail_ = new QLabel(column_);
+    caps_ = new QLabel(this);
+    clock_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    date_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    other_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    other_->setWordWrap(true);
+    fail_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    field_->setEchoMode(QLineEdit::Password);
+    field_->setAccessibleName(QStringLiteral("Password"));
+    field_->setClearButtonEnabled(false);
+    field_->setFrame(false);
+    auto* effect = new QGraphicsOpacityEffect(column_);
+    effect->setOpacity(1);
+    column_->setGraphicsEffect(effect);
+    apply(Config{}, true);
+}
+
+void LockView::apply(const Config& config, bool show_field)
+{
+    config_ = config;
+    show_field_ = show_field;
+    const QDateTime now = QDateTime::currentDateTime();
+    set_clock(strftime_now(config.ui.clock_format, now), strftime_now(config.ui.date_format, now));
+    field_->setPlaceholderText(QString::fromStdString(config.ui.prompt));
+    other_->setText(QString::fromStdString(config.ui.other_output_text));
+    fail_->setText(failed_ ? QString::fromStdString(config.ui.fail_text) : QString());
+    field_->setVisible(show_field_);
+    other_->setVisible(!show_field_);
+    restyle();
+    relayout();
+    update();
+}
+
+void LockView::set_clock(const QString& clock, const QString& date)
+{
+    clock_->setText(clock);
+    clock_->setAccessibleName(clock);
+    date_->setText(date);
+}
+
+void LockView::set_typed(int count)
+{
+    // The real keystrokes live in the Wayland client. The preview and the
+    // painted frame only need the length, so the bullets match.
+    QString bullets;
+    bullets.resize(std::max(0, count), QChar(0x2022));
+    if (field_->text() != bullets) {
+        field_->setText(bullets);
+    }
+}
+
+void LockView::set_failed(bool failed)
+{
+    failed_ = failed;
+    fail_->setText(failed ? QString::fromStdString(config_.ui.fail_text) : QString());
+    restyle();
+}
+
+void LockView::set_checking(bool checking)
+{
+    checking_ = checking;
+    field_->setPlaceholderText(
+        checking ? QStringLiteral("Checking…") : QString::fromStdString(config_.ui.prompt));
+    restyle();
+}
+
+void LockView::set_caps_lock(bool on)
+{
+    caps_->setText(on ? QStringLiteral("Caps Lock") : QString());
+}
+
+void LockView::set_column_opacity(qreal opacity)
+{
+    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
+    if (effect) {
+        effect->setOpacity(opacity);
+    }
+}
+
+QLineEdit* LockView::password_field() const
+{
+    return field_;
+}
+
+QLabel* LockView::clock_label() const
+{
+    return clock_;
+}
+
+QLabel* LockView::fail_label() const
+{
+    return fail_;
+}
+
+void LockView::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    relayout();
+}
+
+void LockView::paintEvent(QPaintEvent*)
+{
+    QPainter painter(this);
+    painter.fillRect(rect(), parse_or(config_.ui.background, "#1a1c1e"));
+}
+
+void LockView::relayout()
+{
+    const int width = this->width();
+    const int height = this->height();
+    const int column_width = std::min(420, std::max(120, width - 48));
+    const int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
+    constexpr int date_px = 16;
+    constexpr int field_h = 44;
+    constexpr int fail_h = 20;
+    const int column_height = clock_px + 8 + date_px + 36 + field_h + 8 + fail_h;
+    const int x = std::max(0, (width - column_width) / 2);
+    int y = static_cast<int>(height * 0.46) - column_height / 2;
+    y = std::max(24, y);
+    column_->setGeometry(x, y, column_width, column_height);
+    clock_->setGeometry(0, 0, column_width, clock_px);
+    date_->setGeometry(0, clock_px + 8, column_width, date_px);
+    const int field_y = clock_px + 8 + date_px + 36;
+    field_->setGeometry(0, field_y, column_width, field_h);
+    other_->setGeometry(0, field_y, column_width, field_h);
+    fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
+    caps_->setGeometry(x, std::max(0, height - 24 - 18), column_width, 18);
+
+    QFont clock_font = clock_->font();
+    clock_font.setPixelSize(clock_px);
+    clock_font.setWeight(QFont::Light);
+    clock_font.setFeature(QFont::Tag("tnum"), 1);
+    clock_->setFont(clock_font);
+    QFont small = date_->font();
+    small.setPixelSize(date_px);
+    date_->setFont(small);
+    other_->setFont(small);
+    QFont fail_font = fail_->font();
+    fail_font.setPixelSize(13);
+    fail_->setFont(fail_font);
+    caps_->setFont(fail_font);
+}
+
+void LockView::restyle()
+{
+    const QColor foreground = parse_or(config_.ui.foreground, "#f2f4f5");
+    const QColor accent = parse_or(config_.ui.accent, "#4c8dff");
+    const QColor error = parse_or(config_.ui.error, "#ffb4ab");
+    QFont base = config_.ui.font.empty() ? QFontDatabase::systemFont(QFontDatabase::GeneralFont)
+                                         : QFont(QString::fromStdString(config_.ui.font));
+    base.setWeight(QFont::Normal);
+    clock_->setFont(base);
+    date_->setFont(base);
+    other_->setFont(base);
+    field_->setFont(base);
+    fail_->setFont(base);
+    caps_->setFont(base);
+    const QString fg = foreground.name();
+    const QString dim = QStringLiteral("rgba(%1,%2,%3,0.70)")
+                            .arg(foreground.red())
+                            .arg(foreground.green())
+                            .arg(foreground.blue());
+    clock_->setStyleSheet(QStringLiteral("color:%1; background:transparent;").arg(fg));
+    date_->setStyleSheet(QStringLiteral("color:%1; background:transparent;").arg(dim));
+    other_->setStyleSheet(date_->styleSheet());
+    caps_->setStyleSheet(date_->styleSheet());
+    fail_->setStyleSheet(QStringLiteral("color:%1; background:transparent;").arg(error.name()));
+    const QColor border = failed_ ? error : (field_->hasFocus() || checking_ ? accent : foreground);
+    const int border_px = (failed_ || field_->hasFocus() || checking_) ? 2 : 1;
+    const qreal border_alpha = (failed_ || field_->hasFocus() || checking_) ? 1.0 : 0.22;
+    field_->setStyleSheet(QStringLiteral(
+                              "QLineEdit {"
+                              " color:%1;"
+                              " background: rgba(%2,%3,%4,0.08);"
+                              " border: %5px solid rgba(%6,%7,%8,%9);"
+                              " border-radius: 12px;"
+                              " padding: 0 16px;"
+                              " selection-background-color: rgba(%10,%11,%12,0.35);"
+                              "}")
+                              .arg(fg)
+                              .arg(foreground.red())
+                              .arg(foreground.green())
+                              .arg(foreground.blue())
+                              .arg(border_px)
+                              .arg(border.red())
+                              .arg(border.green())
+                              .arg(border.blue())
+                              .arg(border_alpha)
+                              .arg(accent.red())
+                              .arg(accent.green())
+                              .arg(accent.blue()));
+    column_->setStyleSheet(QStringLiteral("background:transparent;"));
+}
+
+void render_lock_frame(const Config& config, const PaintRequest& request, uint8_t* pixels, int stride)
+{
+    const int width = request.width;
+    const int height = request.height;
+    if (width <= 0 || height <= 0 || pixels == nullptr) {
+        return;
+    }
+    LockView view;
+    view.setAttribute(Qt::WA_DontShowOnScreen);
+    view.resize(width, height);
+    view.apply(config, request.show_field);
+    view.set_typed(request.typed);
+    view.set_failed(request.failed);
+    view.set_checking(request.checking);
+    view.set_caps_lock(request.caps_lock);
+    view.set_column_opacity(1);
+    QImage image(width, height, QImage::Format_RGB32);
+    image.fill(Qt::transparent);
+    view.render(&image);
+    for (int y = 0; y < height; ++y) {
+        const auto* src = image.constScanLine(y);
+        std::memcpy(pixels + static_cast<size_t>(y) * static_cast<size_t>(stride), src,
+                    static_cast<size_t>(width) * 4);
+    }
+}
+
+} // namespace latch

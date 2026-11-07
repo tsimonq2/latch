@@ -37,6 +37,8 @@ struct Output {
     wl_surface* surface = nullptr;
     ext_session_lock_surface_v1* lock_surface = nullptr;
     Buffer buffer;
+    int width = 0;
+    int height = 0;
 };
 
 struct Client {
@@ -55,6 +57,10 @@ struct Client {
     struct xkb_state* key_state = nullptr;
     std::vector<Output> outputs;
     std::string password;
+    bool failed = false;
+    bool checking = false;
+    bool caps_lock = false;
+    wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool running = true;
     int code = 0;
@@ -114,7 +120,15 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     paint.output_name = output.name.empty() ? std::to_string(output.id) : output.name;
     paint.width = plan->buffer_width;
     paint.height = plan->buffer_height;
-    paint.show_field = true;
+    paint.logical_width = width;
+    paint.logical_height = height;
+    const bool any_focus = client.focus != nullptr;
+    paint.focused = any_focus ? output.surface == client.focus : &output == &client.outputs.front();
+    paint.show_field = paint.focused;
+    paint.typed = static_cast<int>(client.password.size());
+    paint.failed = client.failed;
+    paint.checking = client.checking;
+    paint.caps_lock = client.caps_lock;
     if (client.request.paint) {
         client.request.paint(paint, pixels, stride);
     } else {
@@ -140,6 +154,18 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     }
     wl_surface_commit(output.surface);
     return client.machine.commit(output.id, width, height, false);
+}
+
+void repaint(Client& client)
+{
+    for (auto& output : client.outputs) {
+        if (output.surface && output.width > 0 && output.height > 0) {
+            commit_frame(client, output, output.width, output.height);
+        }
+    }
+    if (client.display) {
+        wl_display_flush(client.display);
+    }
 }
 
 void maybe_ready(Client& client)
@@ -177,6 +203,8 @@ void configure_surface(void* data, ext_session_lock_surface_v1* surface, uint32_
         if (output.lock_surface != surface) {
             continue;
         }
+        output.width = static_cast<int>(width);
+        output.height = static_cast<int>(height);
         client->machine.configure(output.id, serial, static_cast<int>(width), static_cast<int>(height));
         if (!client->machine.ack(output.id, serial)) {
             finish(*client, 2);
@@ -239,9 +267,15 @@ const ext_session_lock_v1_listener kLockListener{on_locked, on_finished};
 
 void submit_password(Client& client)
 {
+    client.checking = true;
+    client.failed = false;
+    repaint(client);
     const bool ok = client.request.authenticate && client.request.authenticate(client.password);
+    client.checking = false;
     client.password.clear();
     if (!ok) {
+        client.failed = true;
+        repaint(client);
         return;
     }
     if (!client.machine.request_unlock() || !client.lock) {
@@ -273,7 +307,12 @@ void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t s
     }
 }
 
-void on_enter(void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {}
+void on_enter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*)
+{
+    auto* client = static_cast<Client*>(data);
+    client->focus = surface;
+    repaint(*client);
+}
 void on_leave(void*, wl_keyboard*, uint32_t, wl_surface*) {}
 
 void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state)
@@ -287,10 +326,12 @@ void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t
         submit_password(*client);
         return;
     }
+    client->failed = false;
     if (sym == XKB_KEY_BackSpace) {
         if (!client->password.empty()) {
             client->password.pop_back();
         }
+        repaint(*client);
         return;
     }
     char utf8[8] = {};
@@ -298,6 +339,7 @@ void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t
     if (n > 0) {
         client->password.append(utf8, static_cast<size_t>(n));
     }
+    repaint(*client);
 }
 
 void on_modifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed, uint32_t latched, uint32_t locked,
@@ -306,7 +348,9 @@ void on_modifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed, uint32
     auto* client = static_cast<Client*>(data);
     if (client->key_state) {
         xkb_state_update_mask(client->key_state, depressed, latched, locked, 0, 0, group);
+        client->caps_lock = xkb_state_led_name_is_active(client->key_state, XKB_LED_NAME_CAPS) == 1;
     }
+    repaint(*client);
 }
 void on_repeat(void*, wl_keyboard*, int32_t, int32_t) {}
 

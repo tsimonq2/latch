@@ -13,7 +13,14 @@ struct PaintRequest {
     std::string output_name;
     int width = 0;
     int height = 0;
+    int logical_width = 0;
+    int logical_height = 0;
     bool show_field = false;
+    bool focused = false;
+    int typed = 0;
+    bool failed = false;
+    bool checking = false;
+    bool caps_lock = false;
 };
 
 struct SessionRequest {
