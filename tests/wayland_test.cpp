@@ -1,0 +1,475 @@
+#include "check.hpp"
+#include "session.hpp"
+
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
+#include <wayland-server.h>
+
+#include "ext-session-lock-v1-server-protocol.h"
+
+#include <xkbcommon/xkbcommon.h>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+namespace {
+
+struct OutputGlobal {
+    const char* name = "DP-1";
+    int width = 640;
+    int height = 480;
+};
+
+struct Mock {
+    wl_display* display = nullptr;
+    bool lock_immediately = false;
+    bool type_password = true;
+    bool reject = false;
+    int output_count = 1;
+    std::atomic<int> commits{0};
+    std::atomic<bool> locked_sent{false};
+    std::atomic<bool> locked_before_any_commit{false};
+    std::atomic<bool> unlocked{false};
+    std::atomic<bool> running{true};
+    wl_resource* lock_resource = nullptr;
+    wl_resource* keyboard = nullptr;
+    std::string keymap;
+    int surfaces = 0;
+    std::thread thread;
+    struct Tagged {
+        Mock* mock = nullptr;
+        const wl_interface* interface = nullptr;
+        const void* implementation = nullptr;
+        const char* output_name = nullptr;
+        int width = 0;
+        int height = 0;
+    };
+    std::vector<Tagged> tags;
+
+    void start(const std::filesystem::path& runtime)
+    {
+        setenv("XDG_RUNTIME_DIR", runtime.c_str(), 1);
+        display = wl_display_create();
+        if (wl_display_add_socket(display, "wayland-latch") != 0) {
+            std::cerr << "mock: add_socket failed\n";
+        }
+        setenv("WAYLAND_DISPLAY", "wayland-latch", 1);
+        xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        xkb_keymap* map = xkb_keymap_new_from_names(context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (map) {
+            char* text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+            if (text) {
+                keymap = text;
+                free(text);
+            }
+            xkb_keymap_unref(map);
+        }
+        xkb_context_unref(context);
+        add_globals();
+        thread = std::thread([this] { loop(); });
+    }
+
+    void stop()
+    {
+        running = false;
+        if (thread.joinable()) {
+            thread.join();
+        }
+        if (display) {
+            wl_display_destroy(display);
+            display = nullptr;
+        }
+    }
+
+    void loop();
+    void add_globals();
+    void send_locked();
+    void type_secret();
+};
+
+Mock* mock_from(wl_resource* resource)
+{
+    return static_cast<Mock*>(wl_resource_get_user_data(resource));
+}
+
+void surface_commit(wl_client*, wl_resource* resource)
+{
+    auto* mock = mock_from(resource);
+    const int seen = ++mock->commits;
+    if (seen >= mock->output_count && mock->type_password && mock->locked_sent.load()) {
+        mock->type_secret();
+    }
+    if (seen >= mock->output_count && !mock->lock_immediately && !mock->locked_sent.load()) {
+        mock->send_locked();
+        if (mock->type_password) {
+            mock->type_secret();
+        }
+    }
+}
+
+void surface_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+void surface_attach(wl_client*, wl_resource*, wl_resource*, int32_t, int32_t) {}
+void surface_damage(wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {}
+void surface_frame(wl_client* client, wl_resource*, uint32_t callback)
+{
+    wl_resource* done = wl_resource_create(client, &wl_callback_interface, 1, callback);
+    if (done) {
+        wl_callback_send_done(done, 0);
+        wl_resource_destroy(done);
+    }
+}
+void surface_region(wl_client*, wl_resource*, wl_resource*) {}
+void surface_transform(wl_client*, wl_resource*, int32_t) {}
+void surface_scale(wl_client*, wl_resource*, int32_t) {}
+void surface_offset(wl_client*, wl_resource*, int32_t, int32_t) {}
+
+const struct wl_surface_interface kSurface{
+    surface_destroy, surface_attach, surface_damage, surface_frame, surface_region, surface_region,
+    surface_commit,  surface_transform, surface_scale, surface_damage, surface_offset, surface_frame,
+};
+
+void compositor_surface(wl_client* client, wl_resource* resource, uint32_t id)
+{
+    const uint32_t version = wl_resource_get_version(resource);
+    wl_resource* surface = wl_resource_create(client, &wl_surface_interface, static_cast<int>(version), id);
+    wl_resource_set_implementation(surface, &kSurface, wl_resource_get_user_data(resource), nullptr);
+}
+void region_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+void region_rect(wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {}
+const struct wl_region_interface kRegion{region_destroy, region_rect, region_rect};
+
+void compositor_region_real(wl_client* client, wl_resource*, uint32_t id)
+{
+    wl_resource* region = wl_resource_create(client, &wl_region_interface, 1, id);
+    wl_resource_set_implementation(region, &kRegion, nullptr, nullptr);
+}
+void compositor_release(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+const struct wl_compositor_interface kCompositor{compositor_surface, compositor_region_real, compositor_release};
+
+void buffer_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+const struct wl_buffer_interface kBuffer{buffer_destroy};
+
+void pool_create(wl_client* client, wl_resource*, uint32_t id, int32_t, int32_t, int32_t, int32_t, uint32_t)
+{
+    wl_resource* buffer = wl_resource_create(client, &wl_buffer_interface, 1, id);
+    wl_resource_set_implementation(buffer, &kBuffer, nullptr, nullptr);
+}
+void pool_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+void pool_resize(wl_client*, wl_resource*, int32_t) {}
+const struct wl_shm_pool_interface kPool{pool_create, pool_destroy, pool_resize};
+
+void shm_pool(wl_client* client, wl_resource* resource, uint32_t id, int32_t fd, int32_t)
+{
+    close(fd);
+    wl_resource* pool = wl_resource_create(client, &wl_shm_pool_interface, 1, id);
+    wl_resource_set_implementation(pool, &kPool, wl_resource_get_user_data(resource), nullptr);
+}
+void shm_release(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+const struct wl_shm_interface kShm{shm_pool, shm_release};
+
+void keyboard_release(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+const struct wl_keyboard_interface kKeyboard{keyboard_release};
+void pointer_cursor(wl_client*, wl_resource*, uint32_t, wl_resource*, int32_t, int32_t) {}
+const struct wl_pointer_interface kPointer{pointer_cursor, keyboard_release};
+
+void seat_keyboard(wl_client* client, wl_resource* resource, uint32_t id)
+{
+    auto* mock = mock_from(resource);
+    const uint32_t version = wl_resource_get_version(resource);
+    wl_resource* keyboard = wl_resource_create(client, &wl_keyboard_interface, static_cast<int>(version), id);
+    wl_resource_set_implementation(keyboard, &kKeyboard, mock, nullptr);
+    mock->keyboard = keyboard;
+    if (mock->keymap.empty()) {
+        return;
+    }
+    int fd = memfd_create("keymap", MFD_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    std::string text = mock->keymap;
+    text.push_back('\0');
+    if (ftruncate(fd, static_cast<off_t>(text.size())) == 0) {
+        if (write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size())) {
+            wl_keyboard_send_keymap(keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
+                                    static_cast<uint32_t>(text.size()));
+        }
+    }
+    close(fd);
+}
+void seat_pointer(wl_client* client, wl_resource*, uint32_t id)
+{
+    wl_resource* pointer = wl_resource_create(client, &wl_pointer_interface, 1, id);
+    wl_resource_set_implementation(pointer, &kPointer, nullptr, nullptr);
+}
+void seat_touch(wl_client*, wl_resource*, uint32_t) {}
+void seat_release(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+const struct wl_seat_interface kSeat{seat_pointer, seat_keyboard, seat_touch, seat_release};
+const struct wl_output_interface kOutput{compositor_release};
+
+void bind_tagged(wl_client* client, void* data, uint32_t version, uint32_t id)
+{
+    auto* tagged = static_cast<Mock::Tagged*>(data);
+    wl_resource* resource = wl_resource_create(client, tagged->interface, version, id);
+    wl_resource_set_implementation(resource, tagged->implementation, tagged->mock, nullptr);
+    if (tagged->interface == &wl_output_interface) {
+        wl_output_send_geometry(resource, 0, 0, 300, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN, "latch", "mock",
+                                WL_OUTPUT_TRANSFORM_NORMAL);
+        wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT, tagged->width, tagged->height, 60000);
+        if (version >= WL_OUTPUT_SCALE_SINCE_VERSION) {
+            wl_output_send_scale(resource, 1);
+        }
+        if (version >= WL_OUTPUT_NAME_SINCE_VERSION) {
+            wl_output_send_name(resource, tagged->output_name);
+        }
+        if (version >= WL_OUTPUT_DONE_SINCE_VERSION) {
+            wl_output_send_done(resource);
+        }
+    }
+    if (tagged->interface == &wl_shm_interface) {
+        wl_shm_send_format(resource, WL_SHM_FORMAT_XRGB8888);
+    }
+    if (tagged->interface == &wl_seat_interface) {
+        wl_seat_send_capabilities(resource, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+        if (version >= WL_SEAT_NAME_SINCE_VERSION) {
+            wl_seat_send_name(resource, "seat0");
+        }
+    }
+}
+
+void lock_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+
+void lock_surface_ack(wl_client*, wl_resource*, uint32_t) {}
+
+const struct ext_session_lock_surface_v1_interface kLockSurface{lock_destroy, lock_surface_ack};
+
+void lock_get_surface(wl_client* client, wl_resource* resource, uint32_t id, wl_resource*, wl_resource*)
+{
+    auto* mock = mock_from(resource);
+    wl_resource* surface = wl_resource_create(client, &ext_session_lock_surface_v1_interface, 1, id);
+    wl_resource_set_implementation(surface, &kLockSurface, mock, nullptr);
+    ++mock->surfaces;
+    ext_session_lock_surface_v1_send_configure(surface, 1, 640, 480);
+}
+
+void lock_unlock(wl_client*, wl_resource* resource)
+{
+    auto* mock = mock_from(resource);
+    mock->unlocked = true;
+    mock->lock_resource = nullptr;
+    wl_resource_destroy(resource);
+}
+
+const struct ext_session_lock_v1_interface kLock{lock_destroy, lock_get_surface, lock_unlock};
+
+void manager_destroy(wl_client*, wl_resource* resource)
+{
+    wl_resource_destroy(resource);
+}
+
+void manager_lock(wl_client* client, wl_resource* resource, uint32_t id)
+{
+    auto* mock = mock_from(resource);
+    wl_resource* lock = wl_resource_create(client, &ext_session_lock_v1_interface, 1, id);
+    wl_resource_set_implementation(lock, &kLock, mock, nullptr);
+    if (mock->lock_resource) {
+        ext_session_lock_v1_send_finished(lock);
+        return;
+    }
+    if (mock->reject) {
+        ext_session_lock_v1_send_finished(lock);
+        return;
+    }
+    mock->lock_resource = lock;
+    if (mock->lock_immediately) {
+        mock->locked_before_any_commit = mock->commits.load() == 0;
+        mock->send_locked();
+    }
+}
+
+const struct ext_session_lock_manager_v1_interface kManager{manager_destroy, manager_lock};
+
+void Mock::send_locked()
+{
+    if (locked_sent || !lock_resource) {
+        return;
+    }
+    ext_session_lock_v1_send_locked(lock_resource);
+    locked_sent = true;
+}
+
+void Mock::type_secret()
+{
+    if (!keyboard || !type_password) {
+        type_password = false;
+        return;
+    }
+    type_password = false;
+    wl_keyboard_send_modifiers(keyboard, 1, 0, 0, 0, 0);
+    wl_array empty;
+    wl_array_init(&empty);
+    // The enter event needs a surface. The keyboard focus is informational
+    // for this test; the client reads keys without using the surface.
+    // Wayland requires a surface object. Use the lock resource's client and
+    // skip enter when we have no surface resource handy: send keys anyway
+    // after a dummy enter is impossible. Create enter only if we stored one.
+    wl_array_release(&empty);
+    const uint32_t keys[] = {31, 18, 46, 19, 18, 20, 28};
+    uint32_t serial = 1;
+    for (uint32_t key : keys) {
+        wl_keyboard_send_key(keyboard, serial, serial, key, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wl_keyboard_send_key(keyboard, serial + 1, serial, key, WL_KEYBOARD_KEY_STATE_RELEASED);
+        serial += 2;
+    }
+}
+
+void Mock::add_globals()
+{
+    tags.clear();
+    tags.reserve(8);
+    auto add = [this](const wl_interface* interface, const void* implementation, int version, const char* name,
+                      int width, int height) {
+        tags.push_back(Tagged{this, interface, implementation, name, width, height});
+        wl_global_create(display, interface, version, &tags.back(), bind_tagged);
+    };
+    add(&wl_compositor_interface, &kCompositor, 6, nullptr, 0, 0);
+    add(&wl_shm_interface, &kShm, 1, nullptr, 0, 0);
+    add(&wl_seat_interface, &kSeat, 5, nullptr, 0, 0);
+    add(&ext_session_lock_manager_v1_interface, &kManager, 1, nullptr, 0, 0);
+    const char* names[] = {"DP-1", "HDMI-A-1"};
+    for (int i = 0; i < output_count && i < 2; ++i) {
+        add(&wl_output_interface, &kOutput, 4, names[i], 640, 480);
+    }
+}
+
+void Mock::loop()
+{
+    while (running) {
+        wl_display_flush_clients(display);
+        wl_event_loop_dispatch(wl_display_get_event_loop(display), 20);
+    }
+    wl_display_terminate(display);
+}
+
+std::filesystem::path make_runtime()
+{
+    auto path = std::filesystem::temp_directory_path() / "latch-runtime";
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path;
+}
+
+void test_round_trip(bool immediate)
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = immediate;
+    mock.output_count = 1;
+    mock.start(runtime);
+    int ready_pipe[2] = {-1, -1};
+    CHECK(pipe(ready_pipe) == 0);
+    latch::SessionRequest request;
+    request.ready_fd = ready_pipe[1];
+    request.authenticate = [](std::string_view password) { return password == "secret"; };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    const int code = latch::run_session(request);
+    char ready = 0;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(ready_pipe[0], &set);
+    timeval wait{2, 0};
+    if (select(ready_pipe[0] + 1, &set, nullptr, nullptr, &wait) == 1) {
+        CHECK(read(ready_pipe[0], &ready, 1) == 1);
+    } else {
+        std::cerr << "ready fd timed out\n";
+        CHECK(false);
+    }
+    CHECK(ready == '\n');
+    close(ready_pipe[0]);
+    close(ready_pipe[1]);
+    CHECK(code == 0);
+    CHECK(mock.unlocked.load());
+    if (immediate) {
+        CHECK(mock.locked_before_any_commit.load());
+    }
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
+void test_rejected_lock()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.reject = true;
+    mock.type_password = false;
+    mock.start(runtime);
+    latch::SessionRequest denied;
+    denied.require_lock = true;
+    CHECK(latch::run_session(denied) == 1);
+    latch::SessionRequest quiet;
+    CHECK(latch::run_session(quiet) == 0);
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
+} // namespace
+
+int main()
+{
+    test_round_trip(false);
+    test_round_trip(true);
+    test_rejected_lock();
+    if (latch_failures != 0) {
+        std::cerr << latch_failures << " checks failed\n";
+        return 1;
+    }
+    return 0;
+}

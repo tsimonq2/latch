@@ -1,0 +1,31 @@
+#pragma once
+
+#include "compiler.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+
+namespace latch {
+
+struct PaintRequest {
+    std::string output_name;
+    int width = 0;
+    int height = 0;
+    bool show_field = false;
+};
+
+struct SessionRequest {
+    bool require_lock = false;
+    // Write one newline here once the session is actually covered.
+    int ready_fd = -1;
+    std::function<bool(std::string_view password)> authenticate;
+    std::function<void(const PaintRequest& request, uint8_t* pixels, int stride)> paint;
+};
+
+// Connects to WAYLAND_DISPLAY and stays there until the session unlocks,
+// another locker already holds it, or the compositor has no lock protocol.
+int run_session(const SessionRequest& request);
+
+} // namespace latch

@@ -56,6 +56,39 @@ target_include_directories(scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 latch_warnings(scale_test)
 add_test(NAME scale COMMAND scale_test)
 
+enable_language(C)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server)
+pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+
+set(LATCH_PROTO_DIR ${CMAKE_CURRENT_BINARY_DIR}/proto)
+file(MAKE_DIRECTORY ${LATCH_PROTO_DIR})
+set(LATCH_LOCK_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/ext-session-lock-v1.xml)
+set(LATCH_LOCK_HEADER ${LATCH_PROTO_DIR}/ext-session-lock-v1-client-protocol.h)
+set(LATCH_LOCK_SERVER ${LATCH_PROTO_DIR}/ext-session-lock-v1-server-protocol.h)
+set(LATCH_LOCK_CODE ${LATCH_PROTO_DIR}/ext-session-lock-v1-protocol.c)
+add_custom_command(
+    OUTPUT ${LATCH_LOCK_HEADER} ${LATCH_LOCK_SERVER} ${LATCH_LOCK_CODE}
+    COMMAND ${WAYLAND_SCANNER} client-header ${LATCH_LOCK_XML} ${LATCH_LOCK_HEADER}
+    COMMAND ${WAYLAND_SCANNER} server-header ${LATCH_LOCK_XML} ${LATCH_LOCK_SERVER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${LATCH_LOCK_XML} ${LATCH_LOCK_CODE}
+    DEPENDS ${LATCH_LOCK_XML}
+    VERBATIM)
+
+set_source_files_properties(${LATCH_LOCK_CODE} PROPERTIES COMPILE_OPTIONS "-w")
+add_library(latch_session STATIC src/session.cpp ${LATCH_LOCK_CODE})
+target_include_directories(latch_session PUBLIC ${LATCH_PROTO_DIR})
+target_link_libraries(latch_session PUBLIC latch_state PkgConfig::WAYLAND_CLIENT PkgConfig::XKBCOMMON)
+latch_warnings(latch_session)
+
+add_executable(wayland_test tests/wayland_test.cpp)
+target_include_directories(wayland_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${LATCH_PROTO_DIR})
+target_link_libraries(wayland_test PRIVATE latch_session PkgConfig::WAYLAND_SERVER PkgConfig::XKBCOMMON)
+latch_warnings(wayland_test)
+add_test(NAME wayland COMMAND wayland_test)
+
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

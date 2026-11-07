@@ -25,6 +25,7 @@ void LockMachine::lock_granted(bool locked_event)
 {
     if (locked_event) {
         saw_locked_ = true;
+        consider_secure();
     }
 }
 
@@ -175,6 +176,11 @@ bool LockMachine::secure() const
 bool LockMachine::saw_locked() const
 {
     return saw_locked_;
+}
+
+bool LockMachine::unlock_was_sent() const
+{
+    return unlock_sent_;
 }
 
 bool LockMachine::failed() const

@@ -44,6 +44,7 @@ public:
 
     bool secure() const;
     bool saw_locked() const;
+    bool unlock_was_sent() const;
     bool failed() const;
     std::optional<int> exit_code() const;
     const std::string& error() const;
