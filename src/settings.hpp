@@ -1,0 +1,58 @@
+#pragma once
+
+#include "compiler.hpp"
+#include "config.hpp"
+
+#include <QWidget>
+
+#include <expected>
+#include <filesystem>
+#include <string>
+
+class QTabWidget;
+
+namespace latch {
+
+class LockView;
+
+// Edits the user file only. The system file stays the fallback.
+class SettingsModel {
+public:
+    static std::expected<SettingsModel, std::string> open(LoadRequest request);
+
+    Config& desired();
+    const Config& desired() const;
+    const Config& baseline() const;
+    bool differs(std::string_view key) const;
+    void use_system(std::string_view key);
+    void restore_system();
+
+    // Writes a sparse file, or removes it when nothing differs.
+    std::expected<void, std::string> save(const std::filesystem::path& config_home) const;
+
+private:
+    SettingsModel(Config desired, Config baseline);
+    Config desired_;
+    Config baseline_;
+};
+
+class SettingsWindow : public QWidget {
+public:
+    explicit SettingsWindow(SettingsModel model, std::filesystem::path config_home, QWidget* parent = nullptr);
+
+    SettingsModel& model();
+    LockView* preview() const;
+    void refresh();
+
+private:
+    void build();
+    void save();
+
+    SettingsModel model_;
+    std::filesystem::path home_;
+    LockView* preview_ = nullptr;
+    LockView* other_ = nullptr;
+    QTabWidget* tabs_ = nullptr;
+};
+
+} // namespace latch
