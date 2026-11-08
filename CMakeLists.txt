@@ -108,6 +108,17 @@ target_include_directories(settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tes
 latch_warnings(settings_test)
 add_test(NAME settings COMMAND settings_test)
 
+pkg_check_modules(PAM REQUIRED IMPORTED_TARGET pam)
+add_library(latch_auth STATIC src/auth.cpp)
+target_link_libraries(latch_auth PUBLIC latch_compiler PkgConfig::PAM)
+latch_warnings(latch_auth)
+
+add_executable(auth_test tests/auth_test.cpp)
+target_link_libraries(auth_test PRIVATE latch_auth)
+target_include_directories(auth_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(auth_test)
+add_test(NAME auth COMMAND auth_test)
+
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
