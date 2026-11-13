@@ -1,4 +1,5 @@
 #include "auth.hpp"
+#include "cli.hpp"
 #include "config.hpp"
 #include "lock_view.hpp"
 #include "logind.hpp"
@@ -8,35 +9,17 @@
 #include "version.hpp"
 
 #include <QApplication>
-#include <QCommandLineParser>
+#include <QCoreApplication>
 
 #include <sys/prctl.h>
+#include <sys/resource.h>
 
-#include <cstdlib>
-#include <filesystem>
+#include <csignal>
+#include <chrono>
 #include <iostream>
-#include <optional>
+#include <thread>
 
 namespace {
-
-latch::LoadRequest request_from_environment(const std::optional<std::filesystem::path>& only)
-{
-    const char* home_env = std::getenv("XDG_CONFIG_HOME");
-    const bool home_set = home_env != nullptr;
-    std::string home = home_set ? home_env : "";
-    if (!home_set) {
-        if (const char* user_home = std::getenv("HOME")) {
-            home = std::string(user_home) + "/.config";
-        }
-    }
-    const char* dirs = std::getenv("XDG_CONFIG_DIRS");
-    auto request = latch::request_from_xdg(only, home, home_set || !home.empty(), dirs != nullptr ? dirs : "",
-                                           dirs != nullptr);
-    if (!home_set && !home.empty()) {
-        request.config_home = home;
-    }
-    return request;
-}
 
 void print_help()
 {
@@ -46,7 +29,12 @@ void print_help()
               << "latch settings           edit the user config\n"
               << "latch status             ask a running daemon\n"
               << "latch reload             tell a running daemon to reload\n"
+              << "latch --config file      read this file instead of the XDG files\n"
+              << "latch --ready-fd n       write a newline when the screen is covered\n"
+              << "latch --pam-service name PAM service (default latch)\n"
+              << "latch --require-lock     fail if another locker holds the session\n"
               << "latch --print-config     show the effective config\n"
+              << "latch --show-origin      with --print-config, name each layer\n"
               << "latch --version\n"
               << "latch --help\n";
 }
@@ -55,64 +43,43 @@ void print_help()
 
 int main(int argc, char** argv)
 {
-    prctl(PR_SET_DUMPABLE, 0);
-    QStringList arguments;
-    for (int i = 0; i < argc; ++i) {
-        arguments.push_back(QString::fromLocal8Bit(argv[i]));
+    std::signal(SIGPIPE, SIG_IGN);
+    if (prctl(PR_SET_DUMPABLE, 0) == 0) {
+        const rlimit core{0, 0};
+        setrlimit(RLIMIT_CORE, &core);
     }
-    QString command = arguments.size() > 1 && !arguments.at(1).startsWith('-') ? arguments.at(1) : QStringLiteral("lock");
-    std::optional<std::filesystem::path> only;
-    int ready_fd = -1;
-    QString pam_service;
-    bool require_lock = false;
-    bool show_origin = false;
-    bool print_config = false;
-    for (int i = 1; i < arguments.size(); ++i) {
-        const auto arg = arguments.at(i);
-        if (arg == "--help" || arg == "-h") {
-            print_help();
-            return 0;
-        }
-        if (arg == "--version" || arg == "-v") {
-            std::cout << latch::version() << "\n";
-            return 0;
-        }
-        if (arg == "--print-config") {
-            print_config = true;
-        } else if (arg == "--show-origin") {
-            show_origin = true;
-        } else if (arg == "--require-lock") {
-            require_lock = true;
-        } else if (arg == "--config" && i + 1 < arguments.size()) {
-            only = arguments.at(++i).toStdString();
-        } else if (arg == "--ready-fd" && i + 1 < arguments.size()) {
-            ready_fd = arguments.at(++i).toInt();
-        } else if (arg == "--pam-service" && i + 1 < arguments.size()) {
-            pam_service = arguments.at(++i);
-        } else if (!arg.startsWith('-') && i == 1) {
-            command = arg;
-        } else if (arg.startsWith('-')) {
-            std::cerr << "unknown option " << arg.toStdString() << "\n";
-            return 4;
-        }
+    const latch::Invocation invocation = latch::parse_invocation(argc, argv);
+    if (invocation.help) {
+        print_help();
+        return 0;
+    }
+    if (invocation.version) {
+        std::cout << latch::version() << "\n";
+        return 0;
+    }
+    if (!invocation.error.empty()) {
+        std::cerr << invocation.error << "\n";
+        return 4;
     }
 
-    auto loaded = latch::load_config(request_from_environment(only));
+    auto loaded = latch::load_config(latch::request_from_environment(invocation.config));
     if (!loaded) {
         std::cerr << loaded.error() << "\n";
         return 4;
     }
-    if (print_config) {
-        std::cout << latch::print_config(*loaded, show_origin);
+    if (invocation.print_config) {
+        std::cout << latch::print_config(*loaded, invocation.show_origin);
         return 0;
     }
-    if (!pam_service.isEmpty()) {
-        loaded->config.auth.pam_service = pam_service.toStdString();
+    if (!invocation.pam_service.empty()) {
+        loaded->config.auth.pam_service = invocation.pam_service;
     }
 
-    if (command == "status" || command == "reload") {
+    if (invocation.command == latch::Invocation::Command::Status ||
+        invocation.command == latch::Invocation::Command::Reload) {
         std::string reply;
-        if (!latch::ask_daemon(command.toStdString(), reply)) {
+        const char* name = invocation.command == latch::Invocation::Command::Status ? "status" : "reload";
+        if (!latch::ask_daemon(name, reply)) {
             std::cerr << "latch daemon is not running\n";
             return 1;
         }
@@ -120,33 +87,43 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    if (command == "settings") {
+    if (invocation.command == latch::Invocation::Command::Settings) {
         QApplication app(argc, argv);
-        const char* home_env = std::getenv("XDG_CONFIG_HOME");
-        std::filesystem::path home = home_env != nullptr ? home_env : std::filesystem::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".config";
-        auto model = latch::SettingsModel::open(request_from_environment(only));
+        auto model = latch::SettingsModel::open(latch::request_from_environment(invocation.config));
         if (!model) {
             std::cerr << model.error() << "\n";
             return 4;
         }
-        latch::SettingsWindow window(std::move(*model), home);
+        const auto request = latch::request_from_environment(invocation.config);
+        if (!request.config_home) {
+            std::cerr << "config home is not an absolute path\n";
+            return 4;
+        }
+        latch::SettingsWindow window(std::move(*model), *request.config_home);
         window.resize(880, 640);
         window.show();
         return app.exec();
     }
 
-    if (command == "daemon") {
+    if (invocation.command == latch::Invocation::Command::Daemon) {
         QCoreApplication app(argc, argv);
-        return latch::run_daemon(loaded->config);
+        auto reload = [invocation]() -> std::expected<latch::Config, std::string> {
+            auto again = latch::load_config(latch::request_from_environment(invocation.config));
+            if (!again) {
+                return std::unexpected(again.error());
+            }
+            if (!invocation.pam_service.empty()) {
+                again->config.auth.pam_service = invocation.pam_service;
+            }
+            return again->config;
+        };
+        return latch::run_daemon(loaded->config, reload);
     }
 
-    if (command != "lock") {
-        std::cerr << "unknown command " << command.toStdString() << "\n";
-        return 4;
-    }
-
+    const bool forced = invocation.require_lock || invocation.config.has_value() || !invocation.pam_service.empty() ||
+                        invocation.ready_fd >= 0;
     std::string reply;
-    if (ready_fd < 0 && latch::ask_daemon("lock", reply)) {
+    if (!forced && latch::ask_daemon("lock", reply)) {
         return 0;
     }
 
@@ -155,10 +132,14 @@ int main(int argc, char** argv)
     const latch::Config config = loaded->config;
     latch::SystemLogin1 login;
     latch::SessionRequest request;
-    request.require_lock = require_lock;
-    request.ready_fd = ready_fd;
+    request.require_lock = invocation.require_lock;
+    request.ready_fd = invocation.ready_fd;
     request.authenticate = [config](std::string_view password) {
-        return latch::authenticate_user(config.auth.pam_service, password, config.auth.reject_empty).ok;
+        const auto result = latch::authenticate_user(config.auth.pam_service, password, config.auth.reject_empty);
+        if (!result.ok && config.auth.fail_delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(config.auth.fail_delay_ms));
+        }
+        return result.ok;
     };
     request.paint = [config](const latch::PaintRequest& frame, uint8_t* pixels, int stride) {
         auto painted = frame;
@@ -173,6 +154,11 @@ int main(int argc, char** argv)
         latch::render_lock_frame(colored, painted, pixels, stride);
     };
     request.on_ready = [&login] { login.set_locked(true); };
-    request.on_unlock = [&login] { login.set_locked(false); };
+    request.on_unlock = [&login, config] {
+        login.set_locked(false);
+        if (config.logind.emit_unlock_signal) {
+            login.emit_unlock();
+        }
+    };
     return latch::run_session(request);
 }

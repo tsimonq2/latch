@@ -28,6 +28,8 @@ public:
     explicit LockMachine(bool require_lock = false);
 
     void missing_global();
+    // The registry round-trip finished, so an empty output list is real.
+    void note_outputs_known();
     void lock_granted(bool locked_event);
     void finished();
     void configure(uint32_t output, uint32_t serial, int width, int height);
@@ -55,6 +57,7 @@ private:
     void consider_secure();
 
     bool require_lock_ = false;
+    bool outputs_known_ = false;
     bool saw_locked_ = false;
     bool secure_latched_ = false;
     bool unlock_sent_ = false;

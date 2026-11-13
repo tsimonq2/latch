@@ -3,6 +3,8 @@
 #include "compiler.hpp"
 #include "config.hpp"
 
+#include <chrono>
+#include <expected>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -12,9 +14,10 @@ namespace latch {
 class Login1 {
 public:
     virtual ~Login1() = default;
-    virtual bool inhibit() = 0;
+    virtual bool inhibit(std::string_view what) = 0;
     virtual void release() = 0;
     virtual void set_locked(bool locked) = 0;
+    virtual void emit_unlock() {}
 };
 
 // What the daemon does with sleep and lock requests. The D-Bus connection
@@ -22,29 +25,44 @@ public:
 class SessionDaemon {
 public:
     using Spawn = std::function<void()>;
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+    using Reload = std::function<std::expected<Config, std::string>()>;
 
-    SessionDaemon(Config config, Login1& login, Spawn spawn);
+    SessionDaemon(Config config, Login1& login, Spawn spawn, Clock clock = {});
 
     void on_prepare_sleep(bool sleeping, bool child_alive);
+    void on_prepare_shutdown(bool shutting_down, bool child_alive);
     void on_child_ready();
+    void on_child_exited();
     void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();
+    void set_reload(Reload reload);
     std::string on_line(std::string_view line);
 
     int spawns() const;
     bool locked() const;
+    bool release_pending() const;
 
 private:
     void spawn_if_needed();
+    void on_prepare(bool starting, bool child_alive, bool enabled, bool relock);
+    void apply_config(Config next);
+    std::string inhibit_what() const;
+    bool wants_inhibit() const;
+    void acquire();
+    void drop();
 
     Config config_;
     Login1& login_;
     Spawn spawn_;
+    Clock clock_;
+    Reload reload_;
     bool holding_ = false;
+    std::string held_what_;
     bool release_pending_ = false;
     bool locked_ = false;
-    int locked_for_ = 0;
+    std::chrono::steady_clock::time_point locked_since_{};
     int spawns_ = 0;
     bool saw_ready_ = false;
 };

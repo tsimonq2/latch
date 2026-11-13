@@ -29,12 +29,17 @@ void LockMachine::lock_granted(bool locked_event)
     }
 }
 
+void LockMachine::note_outputs_known()
+{
+    outputs_known_ = true;
+    consider_secure();
+}
+
 void LockMachine::finished()
 {
     if (saw_locked_) {
-        // The XML says unlock_and_destroy once locked was received, even
-        // when the compositor ended the lock itself.
-        unlock_sent_ = true;
+        // unlock_and_destroy is request_unlock()'s job. finished() only
+        // records that the compositor ended a lock we never received.
         return;
     }
     fail(require_lock_ ? 1 : 0, require_lock_ ? "another client holds the lock" : "");
@@ -154,16 +159,20 @@ void LockMachine::consider_secure()
     if (secure_latched_ || !saw_locked_) {
         return;
     }
-    if (outputs_.empty()) {
-        return;
-    }
+    bool any_live = false;
     for (const auto& [_, slot] : outputs_) {
         if (slot.removed) {
             continue;
         }
+        any_live = true;
         if (!slot.committed) {
             return;
         }
+    }
+    // No outputs yet means the registry has not been read. No outputs after
+    // that, or every output removed, means there is nothing left to cover.
+    if (!any_live && !outputs_known_) {
+        return;
     }
     secure_latched_ = true;
 }

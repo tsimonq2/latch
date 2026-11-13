@@ -2,7 +2,9 @@
 
 #include "contrast.hpp"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QGraphicsOpacityEffect>
 #include <QLabel>
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <limits>
 
 namespace latch {
 namespace {
@@ -23,7 +26,11 @@ QString strftime_now(const std::string& format, const QDateTime& now)
     const std::time_t seconds = static_cast<std::time_t>(now.toSecsSinceEpoch());
     localtime_r(&seconds, &broken);
     char buffer[160] = {};
-    if (strftime(buffer, sizeof buffer, format.c_str(), &broken) == 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    const std::size_t wrote = strftime(buffer, sizeof buffer, format.c_str(), &broken);
+#pragma GCC diagnostic pop
+    if (wrote == 0) {
         return {};
     }
     return QString::fromLocal8Bit(buffer);
@@ -119,6 +126,12 @@ void LockView::set_caps_lock(bool on)
     caps_->setText(on ? QStringLiteral("Caps Lock") : QString());
 }
 
+void LockView::set_focused(bool focused)
+{
+    focused_ = focused;
+    restyle();
+}
+
 void LockView::set_column_opacity(qreal opacity)
 {
     auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
@@ -152,6 +165,33 @@ void LockView::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
     painter.fillRect(rect(), parse_or(config_.ui.background, "#1a1c1e"));
+    if (config_.ui.image.empty()) {
+        return;
+    }
+    QImage picture(QString::fromStdString(config_.ui.image));
+    if (picture.isNull()) {
+        return;
+    }
+    painter.drawImage(rect(), picture);
+}
+
+void LockView::apply_fonts()
+{
+    const int clock_px = std::clamp(static_cast<int>(height() * 0.08), 56, 88);
+    constexpr int date_px = 16;
+    QFont clock_font = clock_->font();
+    clock_font.setPixelSize(clock_px);
+    clock_font.setWeight(QFont::Light);
+    clock_font.setFeature(QFont::Tag("tnum"), 1);
+    clock_->setFont(clock_font);
+    QFont small = date_->font();
+    small.setPixelSize(date_px);
+    date_->setFont(small);
+    other_->setFont(small);
+    QFont fail_font = fail_->font();
+    fail_font.setPixelSize(13);
+    fail_->setFont(fail_font);
+    caps_->setFont(fail_font);
 }
 
 void LockView::relayout()
@@ -175,20 +215,7 @@ void LockView::relayout()
     other_->setGeometry(0, field_y, column_width, field_h);
     fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
     caps_->setGeometry(x, std::max(0, height - 24 - 18), column_width, 18);
-
-    QFont clock_font = clock_->font();
-    clock_font.setPixelSize(clock_px);
-    clock_font.setWeight(QFont::Light);
-    clock_font.setFeature(QFont::Tag("tnum"), 1);
-    clock_->setFont(clock_font);
-    QFont small = date_->font();
-    small.setPixelSize(date_px);
-    date_->setFont(small);
-    other_->setFont(small);
-    QFont fail_font = fail_->font();
-    fail_font.setPixelSize(13);
-    fail_->setFont(fail_font);
-    caps_->setFont(fail_font);
+    apply_fonts();
 }
 
 void LockView::restyle()
@@ -205,6 +232,7 @@ void LockView::restyle()
     field_->setFont(base);
     fail_->setFont(base);
     caps_->setFont(base);
+    apply_fonts();
     const QString fg = foreground.name();
     const QString dim = QStringLiteral("rgba(%1,%2,%3,0.70)")
                             .arg(foreground.red())
@@ -215,9 +243,10 @@ void LockView::restyle()
     other_->setStyleSheet(date_->styleSheet());
     caps_->setStyleSheet(date_->styleSheet());
     fail_->setStyleSheet(QStringLiteral("color:%1; background:transparent;").arg(error.name()));
-    const QColor border = failed_ ? error : (field_->hasFocus() || checking_ ? accent : foreground);
-    const int border_px = (failed_ || field_->hasFocus() || checking_) ? 2 : 1;
-    const qreal border_alpha = (failed_ || field_->hasFocus() || checking_) ? 1.0 : 0.22;
+    const bool emphasized = failed_ || field_->hasFocus() || focused_ || checking_;
+    const QColor border = failed_ ? error : (emphasized ? accent : foreground);
+    const int border_px = emphasized ? 2 : 1;
+    const qreal border_alpha = emphasized ? 1.0 : 0.22;
     field_->setStyleSheet(QStringLiteral(
                               "QLineEdit {"
                               " color:%1;"
@@ -246,26 +275,26 @@ void render_lock_frame(const Config& config, const PaintRequest& request, uint8_
 {
     const int width = request.width;
     const int height = request.height;
-    if (width <= 0 || height <= 0 || pixels == nullptr) {
+    if (width <= 0 || height <= 0 || pixels == nullptr || width > std::numeric_limits<int>::max() / 4 ||
+        stride < width * 4) {
         return;
     }
+    const int logical_width = request.logical_width > 0 ? request.logical_width : width;
+    const int logical_height = request.logical_height > 0 ? request.logical_height : height;
     LockView view;
     view.setAttribute(Qt::WA_DontShowOnScreen);
-    view.resize(width, height);
+    view.resize(logical_width, logical_height);
     view.apply(config, request.show_field);
     view.set_typed(request.typed);
+    view.set_focused(request.focused);
     view.set_failed(request.failed);
     view.set_checking(request.checking);
     view.set_caps_lock(request.caps_lock);
     view.set_column_opacity(1);
-    QImage image(width, height, QImage::Format_RGB32);
-    image.fill(Qt::transparent);
+    QImage image(pixels, width, height, stride, QImage::Format_RGB32);
+    image.setDevicePixelRatio(static_cast<qreal>(width) / static_cast<qreal>(logical_width));
     view.render(&image);
-    for (int y = 0; y < height; ++y) {
-        const auto* src = image.constScanLine(y);
-        std::memcpy(pixels + static_cast<size_t>(y) * static_cast<size_t>(stride), src,
-                    static_cast<size_t>(width) * 4);
-    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
 } // namespace latch

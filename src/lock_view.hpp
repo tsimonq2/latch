@@ -23,6 +23,7 @@ public:
     void set_failed(bool failed);
     void set_checking(bool checking);
     void set_caps_lock(bool on);
+    void set_focused(bool focused);
     void set_column_opacity(qreal opacity);
 
     QLineEdit* password_field() const;
@@ -36,11 +37,13 @@ protected:
 private:
     void relayout();
     void restyle();
+    void apply_fonts();
 
     Config config_{};
     bool show_field_ = true;
     bool failed_ = false;
     bool checking_ = false;
+    bool focused_ = false;
     QLabel* clock_ = nullptr;
     QLabel* date_ = nullptr;
     QLabel* other_ = nullptr;

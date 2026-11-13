@@ -1,7 +1,9 @@
 #include "runtime.hpp"
 
+#include "config.hpp"
 #include "daemon.hpp"
 #include "logind.hpp"
+#include "unique_fd.hpp"
 
 #include <QDBusConnection>
 #include <QCoreApplication>
@@ -9,13 +11,18 @@
 #include <QTimer>
 
 #include <sys/file.h>
+#include <sys/pidfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 
@@ -40,35 +47,73 @@ std::filesystem::path socket_path()
     return dir / "control.sock";
 }
 
+bool peer_is_us(int fd)
+{
+    ucred cred{};
+    socklen_t len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return false;
+    }
+    return cred.uid == geteuid();
+}
+
+bool prepare_directory(const std::filesystem::path& dir, UniqueFd& dirfd)
+{
+    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return false;
+    }
+    if (fchmod(fd, 0700) != 0) {
+        close(fd);
+        return false;
+    }
+    dirfd.reset(fd);
+    return true;
+}
+
 class DaemonLoop : public QObject {
     Q_OBJECT
 public:
-    DaemonLoop(Config config, QObject* parent = nullptr)
+    DaemonLoop(Config config, SystemLogin1& login, std::function<std::expected<Config, std::string>()> reload,
+               std::filesystem::path program, QObject* parent = nullptr)
         : QObject(parent)
-        , login_()
+        , login_(login)
         , daemon_(std::move(config), login_, [this] { spawn(); })
+        , program_(std::move(program))
     {
+        if (reload) {
+            daemon_.set_reload(std::move(reload));
+        }
+        ready_timer_.setSingleShot(true);
+        ready_timer_.setInterval(4000);
+        connect(&ready_timer_, &QTimer::timeout, this, [this] { daemon_.on_ready_timeout(); });
     }
 
     bool listen()
     {
         const auto dir = runtime_dir();
-        if (dir.empty()) {
+        if (dir.empty() || !prepare_directory(dir, dirfd_)) {
             return false;
         }
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
         const auto lock_path = dir / "daemon.lock";
-        lock_fd_ = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
-        if (lock_fd_ < 0 || flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
-            already_ = lock_fd_ >= 0;
+        lock_fd_.reset(open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+        if (!lock_fd_ || flock(lock_fd_.get(), LOCK_EX | LOCK_NB) != 0) {
+            already_ = static_cast<bool>(lock_fd_);
             return false;
         }
         const auto path = socket_path();
+        std::error_code ec;
         std::filesystem::remove(path, ec);
-        listen_fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (listen_fd_ < 0) {
+        listen_fd_.reset(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (!listen_fd_) {
             return false;
         }
         sockaddr_un address{};
@@ -77,18 +122,35 @@ public:
         if (text.size() >= sizeof address.sun_path) {
             return false;
         }
-        std::strncpy(address.sun_path, text.c_str(), sizeof address.sun_path - 1);
-        if (bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 ||
-            ::listen(listen_fd_, 4) != 0) {
+        std::memcpy(address.sun_path, text.data(), text.size() + 1);
+        const mode_t previous = umask(0077);
+        const int bound = bind(listen_fd_.get(), reinterpret_cast<sockaddr*>(&address), sizeof address);
+        umask(previous);
+        if (bound != 0 || ::listen(listen_fd_.get(), 4) != 0) {
             return false;
         }
-        notifier_ = new QSocketNotifier(listen_fd_, QSocketNotifier::Read, this);
+        if (chmod(path.c_str(), 0600) != 0) {
+            return false;
+        }
+        notifier_ = new QSocketNotifier(listen_fd_.get(), QSocketNotifier::Read, this);
         connect(notifier_, &QSocketNotifier::activated, this, [this] { accept_one(); });
         auto bus = QDBusConnection::systemBus();
         if (bus.isConnected()) {
             bus.connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
                         QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("PrepareForSleep"), this,
                         SLOT(prepare_sleep(bool)));
+            bus.connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+                        QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("PrepareForShutdown"), this,
+                        SLOT(prepare_shutdown(bool)));
+            const QString session = login_.session_path();
+            if (!session.isEmpty()) {
+                bus.connect(QStringLiteral("org.freedesktop.login1"), session,
+                            QStringLiteral("org.freedesktop.login1.Session"), QStringLiteral("Lock"), this,
+                            SLOT(session_lock()));
+                bus.connect(QStringLiteral("org.freedesktop.login1"), session,
+                            QStringLiteral("org.freedesktop.login1.Session"), QStringLiteral("Unlock"), this,
+                            SLOT(session_unlock()));
+            }
         }
         return true;
     }
@@ -96,125 +158,204 @@ public:
     bool already() const { return already_; }
 
 public slots:
-    void prepare_sleep(bool sleeping)
+    void prepare_sleep(bool sleeping) { prepare(sleeping, true); }
+    void prepare_shutdown(bool shutting_down) { prepare(shutting_down, false); }
+    void session_lock() { daemon_.on_lock_request(); }
+    void session_unlock() { daemon_.on_unlock_signal(); }
+
+private:
+    bool child_alive()
     {
-        const bool child = child_pid_ > 0 && kill(child_pid_, 0) == 0;
-        daemon_.on_prepare_sleep(sleeping, child && daemon_.locked());
-        if (sleeping) {
-            auto* timer = new QTimer(this);
-            timer->setSingleShot(true);
-            connect(timer, &QTimer::timeout, this, [this, timer] {
-                daemon_.on_ready_timeout();
-                timer->deleteLater();
-            });
-            timer->start(4000);
+        if (child_pid_ <= 0) {
+            return false;
+        }
+        int status = 0;
+        const pid_t got = waitpid(child_pid_, &status, WNOHANG);
+        if (got == child_pid_) {
+            child_pid_ = -1;
+            pidfd_.reset();
+            daemon_.on_child_exited();
+            return false;
+        }
+        return kill(child_pid_, 0) == 0;
+    }
+
+    void prepare(bool starting, bool sleep)
+    {
+        const bool alive = child_alive();
+        if (sleep) {
+            daemon_.on_prepare_sleep(starting, alive);
+        } else {
+            daemon_.on_prepare_shutdown(starting, alive);
+        }
+        if (starting) {
+            ready_timer_.start();
+        } else {
+            ready_timer_.stop();
         }
     }
 
-private:
     void accept_one()
     {
-        const int client = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+        const int client = accept4(listen_fd_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (client < 0) {
+            return;
+        }
+        if (!peer_is_us(client)) {
+            close(client);
+            return;
+        }
+        pollfd wait{};
+        wait.fd = client;
+        wait.events = POLLIN;
+        if (poll(&wait, 1, 500) <= 0) {
+            close(client);
             return;
         }
         char buffer[256] = {};
         const ssize_t got = read(client, buffer, sizeof buffer - 1);
         if (got > 0) {
             const auto reply = daemon_.on_line(std::string_view(buffer, static_cast<size_t>(got)));
-            (void)write(client, reply.data(), reply.size());
+            (void)send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
         }
         close(client);
     }
 
-    void spawn()
+    void note_child_gone()
     {
-        int pipe_fd[2] = {-1, -1};
-        if (pipe(pipe_fd) != 0) {
+        if (child_pid_ <= 0) {
             return;
         }
-        const pid_t pid = fork();
-        if (pid == 0) {
-            dup2(pipe_fd[1], 3);
-            close(pipe_fd[0]);
-            if (pipe_fd[1] != 3) {
-                close(pipe_fd[1]);
-            }
-            char exe[4096] = {};
-            const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
-            if (length > 0) {
-                exe[length] = '\0';
-                execl(exe, exe, "lock", "--ready-fd", "3", nullptr);
-            }
-            _exit(127);
+        int status = 0;
+        const pid_t got = waitpid(child_pid_, &status, WNOHANG);
+        if (got == 0) {
+            return;
         }
-        close(pipe_fd[1]);
+        child_pid_ = -1;
+        pidfd_.reset();
+        ready_timer_.stop();
+        daemon_.on_child_exited();
+    }
+
+    void watch_child(pid_t pid)
+    {
         child_pid_ = pid;
-        auto* ready = new QSocketNotifier(pipe_fd[0], QSocketNotifier::Read, this);
-        connect(ready, &QSocketNotifier::activated, this, [this, ready] {
-            char byte = 0;
-            (void)read(ready->socket(), &byte, 1);
-            daemon_.on_child_ready();
-            ready->setEnabled(false);
-            ready->deleteLater();
+        const int raw = static_cast<int>(syscall(SYS_pidfd_open, pid, static_cast<unsigned int>(PIDFD_NONBLOCK)));
+        if (raw < 0) {
+            auto* timer = new QTimer(this);
+            timer->setInterval(200);
+            connect(timer, &QTimer::timeout, this, [this, timer] {
+                note_child_gone();
+                if (child_pid_ < 0) {
+                    timer->stop();
+                    timer->deleteLater();
+                }
+            });
+            timer->start();
+            return;
+        }
+        pidfd_.reset(raw);
+        auto* note = new QSocketNotifier(pidfd_.get(), QSocketNotifier::Read, this);
+        connect(note, &QSocketNotifier::activated, this, [this, note] {
+            note_child_gone();
+            note->setEnabled(false);
+            note->deleteLater();
         });
     }
 
-    SystemLogin1 login_;
+    void spawn()
+    {
+        std::string program = program_.string();
+        if (program.empty() || program == "/proc/self/exe") {
+            char exe[4096] = {};
+            const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
+            if (length <= 0 || static_cast<size_t>(length) >= sizeof exe - 1) {
+                daemon_.on_child_exited();
+                return;
+            }
+            exe[length] = '\0';
+            program.assign(exe, static_cast<size_t>(length));
+            if (program.find(" (deleted)") != std::string::npos) {
+                daemon_.on_child_exited();
+                return;
+            }
+        }
+        int pipe_fd[2] = {-1, -1};
+        if (pipe2(pipe_fd, O_CLOEXEC) != 0) {
+            daemon_.on_child_exited();
+            return;
+        }
+        const pid_t pid = fork();
+        if (pid < 0) {
+            close(pipe_fd[0]);
+            close(pipe_fd[1]);
+            daemon_.on_child_exited();
+            return;
+        }
+        if (pid == 0) {
+            if (pipe_fd[1] != 3) {
+                if (dup2(pipe_fd[1], 3) < 0) {
+                    _exit(127);
+                }
+                close(pipe_fd[1]);
+            } else if (fcntl(3, F_SETFD, 0) != 0) {
+                _exit(127);
+            }
+            if (pipe_fd[0] != 3) {
+                close(pipe_fd[0]);
+            }
+            execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", nullptr);
+            _exit(127);
+        }
+        close(pipe_fd[1]);
+        watch_child(pid);
+        auto* ready = new QSocketNotifier(pipe_fd[0], QSocketNotifier::Read, this);
+        connect(ready, &QSocketNotifier::activated, this, [this, ready] {
+            char byte = 0;
+            const ssize_t n = read(ready->socket(), &byte, 1);
+            close(ready->socket());
+            ready->setEnabled(false);
+            ready->deleteLater();
+            if (n == 1 && byte == '\n') {
+                daemon_.on_child_ready();
+                ready_timer_.stop();
+                return;
+            }
+            note_child_gone();
+            if (child_pid_ > 0) {
+                int status = 0;
+                waitpid(child_pid_, &status, 0);
+                child_pid_ = -1;
+                pidfd_.reset();
+                daemon_.on_child_exited();
+            }
+        });
+    }
+
+    SystemLogin1& login_;
     SessionDaemon daemon_;
-    int lock_fd_ = -1;
-    int listen_fd_ = -1;
-    pid_t child_pid_ = -1;
+    std::filesystem::path program_;
+    UniqueFd dirfd_;
+    UniqueFd lock_fd_;
+    UniqueFd listen_fd_;
+    UniqueFd pidfd_;
     QSocketNotifier* notifier_ = nullptr;
+    QTimer ready_timer_;
+    pid_t child_pid_ = -1;
     bool already_ = false;
 };
 
 } // namespace
 
-int run_daemon(const Config& config)
+int run_daemon(const Config& config, std::function<std::expected<Config, std::string>()> reload,
+               std::filesystem::path lock_program)
 {
-    DaemonLoop loop(config);
+    SystemLogin1 login;
+    DaemonLoop loop(config, login, std::move(reload), std::move(lock_program));
     if (!loop.listen()) {
         return loop.already() ? 0 : 4;
     }
     return QCoreApplication::instance()->exec();
-}
-
-bool ask_daemon(const std::string& command, std::string& reply)
-{
-    const auto path = socket_path();
-    if (path.empty()) {
-        return false;
-    }
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return false;
-    }
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    const auto text = path.string();
-    if (text.size() >= sizeof address.sun_path) {
-        close(fd);
-        return false;
-    }
-    std::strncpy(address.sun_path, text.c_str(), sizeof address.sun_path - 1);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
-        close(fd);
-        return false;
-    }
-    const auto line = command + "\n";
-    if (write(fd, line.data(), line.size()) < 0) {
-        close(fd);
-        return false;
-    }
-    char buffer[256] = {};
-    const ssize_t got = read(fd, buffer, sizeof buffer - 1);
-    close(fd);
-    if (got <= 0) {
-        return false;
-    }
-    reply.assign(buffer, static_cast<size_t>(got));
-    return true;
 }
 
 } // namespace latch

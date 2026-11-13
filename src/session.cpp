@@ -2,6 +2,7 @@
 
 #include "lock_state.hpp"
 #include "scale.hpp"
+#include "secret.hpp"
 
 #include <wayland-client.h>
 
@@ -9,14 +10,19 @@
 
 #include <xkbcommon/xkbcommon.h>
 
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
-#include <iostream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace latch {
@@ -25,6 +31,7 @@ namespace {
 struct Buffer {
     wl_buffer* buffer = nullptr;
     uint8_t* data = nullptr;
+    std::size_t bytes = 0;
     int stride = 0;
     int height = 0;
 };
@@ -56,36 +63,131 @@ struct Client {
     xkb_keymap* keymap = nullptr;
     struct xkb_state* key_state = nullptr;
     std::vector<Output> outputs;
-    std::string password;
+    SecretBuffer password;
     bool failed = false;
     bool checking = false;
     bool caps_lock = false;
     wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool running = true;
+    bool needs_unlock_sync = false;
+    bool saw_finished = false;
     int code = 0;
+    int auth_fd = -1;
+    std::thread auth_thread;
+    std::atomic<bool> auth_ok{false};
 
     explicit Client(SessionRequest request_in)
         : request(std::move(request_in))
         , machine(request.require_lock)
     {
     }
+
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
+    ~Client()
+    {
+        if (auth_thread.joinable()) {
+            auth_thread.join();
+        }
+        if (auth_fd >= 0) {
+            close(auth_fd);
+        }
+        password.wipe();
+        for (auto& output : outputs) {
+            if (output.buffer.data != nullptr) {
+                munmap(output.buffer.data, output.buffer.bytes);
+                output.buffer.data = nullptr;
+            }
+        }
+        if (key_state != nullptr) {
+            xkb_state_unref(key_state);
+        }
+        if (keymap != nullptr) {
+            xkb_keymap_unref(keymap);
+        }
+        if (xkb != nullptr) {
+            xkb_context_unref(xkb);
+        }
+        release_wayland();
+    }
+
+    // wl_display_disconnect does not free every proxy on this libwayland.
+    void release_wayland()
+    {
+        if (display == nullptr) {
+            return;
+        }
+        for (auto& output : outputs) {
+            if (output.buffer.data != nullptr) {
+                munmap(output.buffer.data, output.buffer.bytes);
+                output.buffer.data = nullptr;
+            }
+            if (output.buffer.buffer != nullptr) {
+                wl_buffer_destroy(output.buffer.buffer);
+                output.buffer.buffer = nullptr;
+            }
+            if (output.lock_surface != nullptr) {
+                ext_session_lock_surface_v1_destroy(output.lock_surface);
+                output.lock_surface = nullptr;
+            }
+            if (output.surface != nullptr) {
+                wl_surface_destroy(output.surface);
+                output.surface = nullptr;
+            }
+            if (output.output != nullptr) {
+                wl_proxy_destroy(reinterpret_cast<wl_proxy*>(output.output));
+                output.output = nullptr;
+            }
+        }
+        if (keyboard != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(keyboard));
+            keyboard = nullptr;
+        }
+        if (seat != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(seat));
+            seat = nullptr;
+        }
+        if (lock != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(lock));
+            lock = nullptr;
+        }
+        if (manager != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(manager));
+            manager = nullptr;
+        }
+        if (shm != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(shm));
+            shm = nullptr;
+        }
+        if (compositor != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(compositor));
+            compositor = nullptr;
+        }
+        if (registry != nullptr) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy*>(registry));
+            registry = nullptr;
+        }
+        wl_display_disconnect(display);
+        display = nullptr;
+    }
 };
 
 void destroy_buffer(Buffer& buffer)
 {
-    if (buffer.buffer) {
+    if (buffer.buffer != nullptr) {
         wl_buffer_destroy(buffer.buffer);
     }
-    if (buffer.data) {
-        munmap(buffer.data, static_cast<size_t>(buffer.stride * buffer.height));
+    if (buffer.data != nullptr) {
+        munmap(buffer.data, buffer.bytes);
     }
     buffer = {};
 }
 
-int create_shm_fd(size_t size)
+int create_shm_fd(std::size_t size)
 {
-    int fd = memfd_create("latch", MFD_CLOEXEC);
+    const int fd = memfd_create("latch", MFD_CLOEXEC);
     if (fd < 0) {
         return -1;
     }
@@ -98,14 +200,17 @@ int create_shm_fd(size_t size)
 
 bool commit_frame(Client& client, Output& output, int width, int height)
 {
-    const auto plan = plan_scale(width, height, std::nullopt, output.scale);
+    const uint32_t surface_version = output.surface == nullptr
+                                         ? 0
+                                         : wl_proxy_get_version(reinterpret_cast<wl_proxy*>(output.surface));
+    const int effective_scale = surface_version >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION ? output.scale : 1;
+    const auto plan = plan_scale(width, height, std::nullopt, effective_scale);
     if (!plan) {
         client.machine.commit(output.id, width, height, true);
         return false;
     }
-    destroy_buffer(output.buffer);
     const int stride = plan->buffer_width * 4;
-    const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(plan->buffer_height);
+    const auto bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(plan->buffer_height);
     const int fd = create_shm_fd(bytes);
     if (fd < 0) {
         return false;
@@ -125,7 +230,7 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     const bool any_focus = client.focus != nullptr;
     paint.focused = any_focus ? output.surface == client.focus : &output == &client.outputs.front();
     paint.show_field = paint.focused;
-    paint.typed = static_cast<int>(client.password.size());
+    paint.typed = client.password.codepoints();
     paint.failed = client.failed;
     paint.checking = client.checking;
     paint.caps_lock = client.caps_lock;
@@ -136,18 +241,28 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     }
     wl_shm_pool* pool = wl_shm_create_pool(client.shm, fd, static_cast<int32_t>(bytes));
     close(fd);
-    output.buffer.buffer = wl_shm_pool_create_buffer(pool, 0, plan->buffer_width, plan->buffer_height, stride,
-                                                     WL_SHM_FORMAT_XRGB8888);
+    if (pool == nullptr) {
+        munmap(mapped, bytes);
+        return false;
+    }
+    wl_buffer* created = wl_shm_pool_create_buffer(pool, 0, plan->buffer_width, plan->buffer_height, stride,
+                                                   WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
+    if (created == nullptr) {
+        munmap(mapped, bytes);
+        return false;
+    }
+    destroy_buffer(output.buffer);
+    output.buffer.buffer = created;
     output.buffer.data = pixels;
+    output.buffer.bytes = bytes;
     output.buffer.stride = stride;
     output.buffer.height = plan->buffer_height;
-    const uint32_t surface_version = wl_proxy_get_version(reinterpret_cast<wl_proxy*>(output.surface));
-    if (surface_version >= 6) {
+    if (surface_version >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
         wl_surface_set_buffer_scale(output.surface, plan->buffer_scale);
     }
     wl_surface_attach(output.surface, output.buffer.buffer, 0, 0);
-    if (surface_version >= 4) {
+    if (surface_version >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
         wl_surface_damage_buffer(output.surface, 0, 0, plan->buffer_width, plan->buffer_height);
     } else {
         wl_surface_damage(output.surface, 0, 0, width, height);
@@ -159,11 +274,11 @@ bool commit_frame(Client& client, Output& output, int width, int height)
 void repaint(Client& client)
 {
     for (auto& output : client.outputs) {
-        if (output.surface && output.width > 0 && output.height > 0) {
+        if (output.surface != nullptr && output.width > 0 && output.height > 0) {
             commit_frame(client, output, output.width, output.height);
         }
     }
-    if (client.display) {
+    if (client.display != nullptr) {
         wl_display_flush(client.display);
     }
 }
@@ -189,6 +304,29 @@ void finish(Client& client, int code)
     client.running = false;
 }
 
+void destroy_lock_role(Output& output)
+{
+    destroy_buffer(output.buffer);
+    if (output.lock_surface != nullptr) {
+        ext_session_lock_surface_v1_destroy(output.lock_surface);
+        output.lock_surface = nullptr;
+    }
+    if (output.surface != nullptr) {
+        wl_surface_destroy(output.surface);
+        output.surface = nullptr;
+    }
+}
+
+void destroy_roles(Client& client)
+{
+    if (client.focus != nullptr) {
+        client.focus = nullptr;
+    }
+    for (auto& output : client.outputs) {
+        destroy_lock_role(output);
+    }
+}
+
 Output* output_from_wl(Client& client, wl_output* output)
 {
     for (auto& slot : client.outputs) {
@@ -199,23 +337,38 @@ Output* output_from_wl(Client& client, wl_output* output)
     return nullptr;
 }
 
+Output* output_from_id(Client& client, uint32_t id)
+{
+    for (auto& slot : client.outputs) {
+        if (slot.id == id) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
 void configure_surface(void* data, ext_session_lock_surface_v1* surface, uint32_t serial, uint32_t width,
                        uint32_t height)
 {
     auto* client = static_cast<Client*>(data);
+    if (width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        finish(*client, 2);
+        return;
+    }
     for (auto& output : client->outputs) {
         if (output.lock_surface != surface) {
             continue;
         }
         output.width = static_cast<int>(width);
         output.height = static_cast<int>(height);
-        client->machine.configure(output.id, serial, static_cast<int>(width), static_cast<int>(height));
+        client->machine.configure(output.id, serial, output.width, output.height);
         if (!client->machine.ack(output.id, serial)) {
             finish(*client, 2);
             return;
         }
         ext_session_lock_surface_v1_ack_configure(surface, serial);
-        if (!commit_frame(*client, output, static_cast<int>(width), static_cast<int>(height))) {
+        if (!commit_frame(*client, output, output.width, output.height)) {
             finish(*client, client->machine.exit_code().value_or(2));
             return;
         }
@@ -228,7 +381,7 @@ const ext_session_lock_surface_v1_listener kSurfaceListener{configure_surface};
 
 void make_lock_surface(Client& client, Output& output)
 {
-    if (!client.lock || output.surface) {
+    if (client.lock == nullptr || output.surface != nullptr) {
         return;
     }
     client.machine.output_appeared(output.id);
@@ -239,7 +392,80 @@ void make_lock_surface(Client& client, Output& output)
     output.surface = wl_compositor_create_surface(client.compositor);
     output.lock_surface = ext_session_lock_v1_get_lock_surface(client.lock, output.surface, output.output);
     ext_session_lock_surface_v1_add_listener(output.lock_surface, &kSurfaceListener, &client);
-    ext_session_lock_surface_v1_set_user_data(output.lock_surface, &client);
+}
+
+void unlock_now(Client& client);
+
+void begin_auth(Client& client)
+{
+    if (client.checking) {
+        return;
+    }
+    client.checking = true;
+    client.failed = false;
+    SecretBuffer secret = std::move(client.password);
+    client.password.wipe();
+    repaint(client);
+    if (client.auth_fd < 0) {
+        client.auth_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    }
+    if (client.auth_fd < 0) {
+        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        client.checking = false;
+        client.auth_ok.store(ok);
+        if (!ok) {
+            client.failed = true;
+            repaint(client);
+            return;
+        }
+        unlock_now(client);
+        return;
+    }
+    if (client.auth_thread.joinable()) {
+        client.auth_thread.join();
+    }
+    client.auth_thread = std::thread([&client, secret = std::move(secret)]() mutable {
+        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        secret.wipe();
+        client.auth_ok.store(ok);
+        const uint64_t one = 1;
+        if (client.auth_fd >= 0) {
+            (void)write(client.auth_fd, &one, sizeof one);
+        }
+    });
+}
+
+void unlock_now(Client& client)
+{
+    if (!client.machine.request_unlock() || client.lock == nullptr) {
+        client.failed = true;
+        client.checking = false;
+        repaint(client);
+        return;
+    }
+    ext_session_lock_v1_unlock_and_destroy(client.lock);
+    client.lock = nullptr;
+    destroy_roles(client);
+    client.needs_unlock_sync = true;
+    finish(client, 0);
+}
+
+void finish_auth(Client& client)
+{
+    uint64_t value = 0;
+    if (client.auth_fd >= 0) {
+        (void)read(client.auth_fd, &value, sizeof value);
+    }
+    if (client.auth_thread.joinable()) {
+        client.auth_thread.join();
+    }
+    client.checking = false;
+    if (!client.auth_ok.load()) {
+        client.failed = true;
+        repaint(client);
+        return;
+    }
+    unlock_now(client);
 }
 
 void on_locked(void* data, ext_session_lock_v1*)
@@ -254,13 +480,17 @@ void on_finished(void* data, ext_session_lock_v1* lock)
     auto* client = static_cast<Client*>(data);
     client->machine.finished();
     if (client->machine.saw_locked()) {
-        if (client->machine.request_unlock()) {
+        if (client->machine.request_unlock() && client->lock != nullptr) {
             ext_session_lock_v1_unlock_and_destroy(lock);
             client->lock = nullptr;
         }
+        destroy_roles(*client);
+        client->saw_finished = true;
+        client->needs_unlock_sync = true;
+        finish(*client, 0);
         return;
     }
-    if (client->machine.request_destroy()) {
+    if (client->machine.request_destroy() && client->lock != nullptr) {
         ext_session_lock_v1_destroy(lock);
         client->lock = nullptr;
     }
@@ -269,35 +499,16 @@ void on_finished(void* data, ext_session_lock_v1* lock)
 
 const ext_session_lock_v1_listener kLockListener{on_locked, on_finished};
 
-void submit_password(Client& client)
+bool control_held(const Client& client)
 {
-    client.checking = true;
-    client.failed = false;
-    repaint(client);
-    const bool ok = client.request.authenticate && client.request.authenticate(client.password);
-    client.checking = false;
-    client.password.clear();
-    if (!ok) {
-        client.failed = true;
-        repaint(client);
-        return;
-    }
-    if (!client.machine.request_unlock() || !client.lock) {
-        return;
-    }
-    if (client.request.on_unlock) {
-        client.request.on_unlock();
-    }
-    ext_session_lock_v1_unlock_and_destroy(client.lock);
-    client.lock = nullptr;
-    wl_display_roundtrip(client.display);
-    finish(client, 0);
+    return client.key_state != nullptr &&
+           xkb_state_mod_name_is_active(client.key_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) == 1;
 }
 
 void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t size)
 {
     auto* client = static_cast<Client*>(data);
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || client->xkb == nullptr || size == 0) {
         close(fd);
         return;
     }
@@ -306,12 +517,23 @@ void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t s
     if (mapped == MAP_FAILED) {
         return;
     }
-    client->keymap = xkb_keymap_new_from_string(client->xkb, static_cast<const char*>(mapped),
-                                                XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    const auto* text = static_cast<const char*>(mapped);
+    const std::size_t length = text[size - 1] == '\0' ? size - 1 : size;
+    xkb_keymap* keymap = xkb_keymap_new_from_buffer(client->xkb, text, length, XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                    XKB_KEYMAP_COMPILE_NO_FLAGS);
     munmap(mapped, size);
-    if (client->keymap) {
-        client->key_state = xkb_state_new(client->keymap);
+    if (keymap == nullptr) {
+        return;
     }
+    if (client->key_state != nullptr) {
+        xkb_state_unref(client->key_state);
+        client->key_state = nullptr;
+    }
+    if (client->keymap != nullptr) {
+        xkb_keymap_unref(client->keymap);
+    }
+    client->keymap = keymap;
+    client->key_state = xkb_state_new(client->keymap);
 }
 
 void on_enter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*)
@@ -325,27 +547,36 @@ void on_leave(void*, wl_keyboard*, uint32_t, wl_surface*) {}
 void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state)
 {
     auto* client = static_cast<Client*>(data);
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !client->key_state) {
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || client->key_state == nullptr || !client->machine.saw_locked() ||
+        client->checking) {
         return;
     }
     const xkb_keysym_t sym = xkb_state_key_get_one_sym(client->key_state, key + 8);
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-        submit_password(*client);
+        begin_auth(*client);
         return;
     }
     client->failed = false;
+    if (sym == XKB_KEY_Escape || (sym == XKB_KEY_u && control_held(*client))) {
+        client->password.wipe();
+        repaint(*client);
+        return;
+    }
     if (sym == XKB_KEY_BackSpace) {
-        if (!client->password.empty()) {
-            client->password.pop_back();
-        }
+        client->password.pop_codepoint();
         repaint(*client);
         return;
     }
     char utf8[8] = {};
     const int n = xkb_state_key_get_utf8(client->key_state, key + 8, utf8, sizeof utf8);
-    if (n > 0) {
-        client->password.append(utf8, static_cast<size_t>(n));
+    if (n == 1 && (static_cast<unsigned char>(utf8[0]) < 0x20 || static_cast<unsigned char>(utf8[0]) == 0x7f)) {
+        explicit_bzero(utf8, sizeof utf8);
+        return;
     }
+    if (n > 0) {
+        client->password.append_utf8(std::string_view(utf8, static_cast<std::size_t>(n)));
+    }
+    explicit_bzero(utf8, sizeof utf8);
     repaint(*client);
 }
 
@@ -353,7 +584,7 @@ void on_modifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed, uint32
                   uint32_t group)
 {
     auto* client = static_cast<Client*>(data);
-    if (client->key_state) {
+    if (client->key_state != nullptr) {
         xkb_state_update_mask(client->key_state, depressed, latched, locked, 0, 0, group);
         client->caps_lock = xkb_state_led_name_is_active(client->key_state, XKB_LED_NAME_CAPS) == 1;
     }
@@ -363,10 +594,27 @@ void on_repeat(void*, wl_keyboard*, int32_t, int32_t) {}
 
 const wl_keyboard_listener kKeyboardListener{on_keymap, on_enter, on_leave, on_key, on_modifiers, on_repeat};
 
+void release_keyboard(Client& client)
+{
+    if (client.keyboard == nullptr) {
+        return;
+    }
+    if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(client.keyboard)) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) {
+        wl_keyboard_release(client.keyboard);
+    } else {
+        wl_keyboard_destroy(client.keyboard);
+    }
+    client.keyboard = nullptr;
+}
+
 void seat_caps(void* data, wl_seat* seat, uint32_t capabilities)
 {
     auto* client = static_cast<Client*>(data);
-    if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !client->keyboard) {
+    if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) == 0) {
+        release_keyboard(*client);
+        return;
+    }
+    if (client->keyboard == nullptr) {
         client->keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(client->keyboard, &kKeyboardListener, client);
     }
@@ -379,7 +627,14 @@ void output_geometry(void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int3
 {
 }
 void output_mode(void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {}
-void output_done(void*, wl_output*) {}
+void output_done(void* data, wl_output* output)
+{
+    auto* client = static_cast<Client*>(data);
+    if (auto* slot = output_from_wl(*client, output); slot != nullptr && slot->surface != nullptr && slot->width > 0 &&
+                                                       slot->height > 0) {
+        commit_frame(*client, *slot, slot->width, slot->height);
+    }
+}
 void output_scale(void* data, wl_output* output, int32_t factor)
 {
     auto* client = static_cast<Client*>(data);
@@ -391,7 +646,7 @@ void output_name(void* data, wl_output* output, const char* name)
 {
     auto* client = static_cast<Client*>(data);
     if (auto* slot = output_from_wl(*client, output)) {
-        slot->name = name;
+        slot->name = name == nullptr ? "" : name;
     }
 }
 void output_description(void*, wl_output*, const char*) {}
@@ -401,12 +656,12 @@ const wl_output_listener kOutputListener{output_geometry, output_mode, output_do
 void on_global(void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t version)
 {
     auto* client = static_cast<Client*>(data);
-    if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+    if (std::strcmp(interface, wl_compositor_interface.name) == 0 && client->compositor == nullptr) {
         client->compositor = static_cast<wl_compositor*>(
             wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 6u)));
-    } else if (std::strcmp(interface, wl_shm_interface.name) == 0) {
+    } else if (std::strcmp(interface, wl_shm_interface.name) == 0 && client->shm == nullptr) {
         client->shm = static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
-    } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
+    } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && client->seat == nullptr) {
         client->seat = static_cast<wl_seat*>(
             wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u)));
         wl_seat_add_listener(client->seat, &kSeatListener, client);
@@ -415,17 +670,65 @@ void on_global(void* data, wl_registry* registry, uint32_t name, const char* int
         output.id = name;
         output.output = static_cast<wl_output*>(
             wl_registry_bind(registry, name, &wl_output_interface, std::min(version, 4u)));
-        client->outputs.push_back(output);
+        client->outputs.push_back(std::move(output));
         wl_output_add_listener(client->outputs.back().output, &kOutputListener, client);
-    } else if (std::strcmp(interface, ext_session_lock_manager_v1_interface.name) == 0) {
+        if (client->lock != nullptr) {
+            make_lock_surface(*client, client->outputs.back());
+            wl_display_flush(client->display);
+        }
+    } else if (std::strcmp(interface, ext_session_lock_manager_v1_interface.name) == 0 && client->manager == nullptr) {
         client->manager = static_cast<ext_session_lock_manager_v1*>(
             wl_registry_bind(registry, name, &ext_session_lock_manager_v1_interface, 1));
     }
 }
 
-void on_global_remove(void*, wl_registry*, uint32_t) {}
+void on_global_remove(void* data, wl_registry*, uint32_t name)
+{
+    auto* client = static_cast<Client*>(data);
+    auto* slot = output_from_id(*client, name);
+    if (slot == nullptr) {
+        return;
+    }
+    if (client->focus == slot->surface) {
+        client->focus = nullptr;
+    }
+    destroy_lock_role(*slot);
+    if (slot->output != nullptr) {
+        if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(slot->output)) >= WL_OUTPUT_RELEASE_SINCE_VERSION) {
+            wl_output_release(slot->output);
+        } else {
+            wl_output_destroy(slot->output);
+        }
+        slot->output = nullptr;
+    }
+    client->machine.output_removed(name);
+    const auto id = name;
+    std::erase_if(client->outputs, [id](const Output& output) { return output.id == id; });
+    maybe_ready(*client);
+    repaint(*client);
+}
 
 const wl_registry_listener kRegistryListener{on_global, on_global_remove};
+
+void sync_unlock(Client& client)
+{
+    if (!client.needs_unlock_sync || client.display == nullptr) {
+        return;
+    }
+    const int synced = wl_display_roundtrip(client.display);
+    if (synced < 0 && !client.saw_finished) {
+        const int err = wl_display_get_error(client.display);
+        if (client.machine.unlock_was_sent() && err == EPROTO) {
+            client.machine.unlock_already_gone();
+            client.code = 0;
+        } else {
+            client.code = 2;
+        }
+    }
+    if (client.code == 0 && client.request.on_unlock) {
+        client.request.on_unlock();
+    }
+}
 
 } // namespace
 
@@ -434,16 +737,17 @@ int run_session(const SessionRequest& request)
     Client client(request);
     client.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     client.display = wl_display_connect(nullptr);
-    if (!client.display) {
+    if (client.display == nullptr) {
         return 5;
     }
     client.registry = wl_display_get_registry(client.display);
     wl_registry_add_listener(client.registry, &kRegistryListener, &client);
-    wl_display_roundtrip(client.display);
-    wl_display_roundtrip(client.display);
-    if (!client.manager || !client.compositor || !client.shm) {
+    if (wl_display_roundtrip(client.display) < 0 || wl_display_roundtrip(client.display) < 0) {
+        return 2;
+    }
+    client.machine.note_outputs_known();
+    if (client.manager == nullptr || client.compositor == nullptr || client.shm == nullptr) {
         client.machine.missing_global();
-        wl_display_disconnect(client.display);
         return 3;
     }
     client.lock = ext_session_lock_manager_v1_lock(client.manager);
@@ -451,28 +755,47 @@ int run_session(const SessionRequest& request)
     for (auto& output : client.outputs) {
         make_lock_surface(client, output);
     }
-    while (client.running && wl_display_dispatch(client.display) != -1) {
-    }
-    if (client.running && wl_display_get_error(client.display) != 0) {
-        if (client.machine.unlock_was_sent()) {
-            client.machine.unlock_already_gone();
-            client.code = 0;
-            client.running = false;
+    while (client.running) {
+        while (client.running && wl_display_prepare_read(client.display) != 0) {
+            if (wl_display_dispatch_pending(client.display) < 0) {
+                client.running = false;
+            }
+        }
+        if (!client.running) {
+            break;
+        }
+        wl_display_flush(client.display);
+        pollfd fds[2] = {};
+        fds[0].fd = wl_display_get_fd(client.display);
+        fds[0].events = POLLIN;
+        nfds_t count = 1;
+        if (client.checking && client.auth_fd >= 0) {
+            fds[1].fd = client.auth_fd;
+            fds[1].events = POLLIN;
+            count = 2;
+        }
+        const int waited = poll(fds, count, 1000);
+        if (waited > 0 && (fds[0].revents & POLLIN) != 0) {
+            wl_display_read_events(client.display);
         } else {
-            client.code = 2;
+            wl_display_cancel_read(client.display);
+        }
+        if (wl_display_dispatch_pending(client.display) < 0 && client.running) {
+            if (client.machine.unlock_was_sent()) {
+                client.machine.unlock_already_gone();
+                client.code = 0;
+            } else {
+                client.code = 2;
+            }
             client.running = false;
         }
+        if (client.running && client.checking && count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0) {
+            finish_auth(client);
+        } else if (client.running && waited == 0) {
+            repaint(client);
+        }
     }
-    if (client.key_state) {
-        xkb_state_unref(client.key_state);
-    }
-    if (client.keymap) {
-        xkb_keymap_unref(client.keymap);
-    }
-    if (client.xkb) {
-        xkb_context_unref(client.xkb);
-    }
-    wl_display_disconnect(client.display);
+    sync_unlock(client);
     if (!client.running) {
         return client.code;
     }

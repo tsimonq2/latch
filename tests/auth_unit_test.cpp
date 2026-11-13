@@ -1,0 +1,120 @@
+#include "auth_test.hpp"
+#include "check.hpp"
+
+#include <security/pam_appl.h>
+
+#include <cstring>
+#include <iostream>
+#include <string>
+
+namespace {
+
+struct Script {
+    bool lookup_ok = true;
+    int start_rc = PAM_SUCCESS;
+    int auth_rc = PAM_SUCCESS;
+    int acct_rc = PAM_SUCCESS;
+    int setcred_flags = -1;
+    int end_status = -999;
+    int prompt = PAM_PROMPT_ECHO_OFF;
+    bool saw_password = false;
+};
+
+Script script;
+
+bool lookup_user(std::string& name)
+{
+    if (!script.lookup_ok) {
+        return false;
+    }
+    name = "ada";
+    return true;
+}
+
+int pam_start(const char*, const char*, const pam_conv* conv, pam_handle_t** handle)
+{
+    if (script.start_rc != PAM_SUCCESS) {
+        return script.start_rc;
+    }
+    *handle = reinterpret_cast<pam_handle_t*>(1);
+    pam_message message{script.prompt, "Password:"};
+    const pam_message* messages = &message;
+    pam_response* responses = nullptr;
+    const int conversed = conv->conv(1, &messages, &responses, conv->appdata_ptr);
+    if (conversed != PAM_SUCCESS) {
+        return conversed;
+    }
+    if (responses != nullptr && responses[0].resp != nullptr) {
+        script.saw_password = std::strcmp(responses[0].resp, "secret") == 0;
+        explicit_bzero(responses[0].resp, std::strlen(responses[0].resp));
+        free(responses[0].resp);
+    }
+    free(responses);
+    return PAM_SUCCESS;
+}
+
+int pam_authenticate(pam_handle_t*, int) { return script.auth_rc; }
+int pam_acct(pam_handle_t*, int) { return script.acct_rc; }
+int pam_setcred(pam_handle_t*, int flags)
+{
+    script.setcred_flags = flags;
+    return PAM_SUCCESS;
+}
+int pam_end(pam_handle_t*, int status)
+{
+    script.end_status = status;
+    return PAM_SUCCESS;
+}
+const char* pam_strerror(pam_handle_t*, int) { return "no"; }
+
+latch::PamCalls calls()
+{
+    return {pam_start, pam_authenticate, pam_acct, pam_setcred, pam_end, pam_strerror, lookup_user};
+}
+
+} // namespace
+
+int main()
+{
+    const auto empty = latch::authenticate_with(calls(), "latch", "", true);
+    CHECK(!empty.ok);
+    CHECK(empty.message == "empty password");
+
+    const auto bad_service = latch::authenticate_with(calls(), "../latch", "secret", true);
+    CHECK(!bad_service.ok);
+    CHECK(bad_service.message == "invalid pam service");
+
+    script.lookup_ok = false;
+    const auto no_user = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!no_user.ok);
+    CHECK(no_user.message == "cannot resolve current user");
+    script.lookup_ok = true;
+
+    script.prompt = PAM_PROMPT_ECHO_ON;
+    const auto echo = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!echo.ok);
+    script.prompt = PAM_PROMPT_ECHO_OFF;
+
+    const auto ok = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(ok.ok);
+    CHECK(script.saw_password);
+    CHECK(script.setcred_flags == PAM_REINITIALIZE_CRED);
+    CHECK(script.end_status == PAM_SUCCESS);
+
+    script.auth_rc = PAM_AUTH_ERR;
+    const auto wrong = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!wrong.ok);
+    CHECK(script.end_status == PAM_AUTH_ERR);
+    script.auth_rc = PAM_SUCCESS;
+
+    script.acct_rc = PAM_ACCT_EXPIRED;
+    const auto expired = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!expired.ok);
+    CHECK(script.end_status == PAM_ACCT_EXPIRED);
+
+    if (latch_failures != 0) {
+        std::cerr << latch_failures << " checks failed\n";
+        return 1;
+    }
+    return 0;
+}

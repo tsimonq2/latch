@@ -1,17 +1,21 @@
 #include "check.hpp"
 #include "daemon.hpp"
 
+#include <chrono>
+#include <expected>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 namespace {
 
 class FakeLogin1 : public latch::Login1 {
 public:
-    bool inhibit() override
+    bool inhibit(std::string_view what) override
     {
         ++inhibits;
         held = true;
+        last_what = std::string(what);
         return true;
     }
     void release() override
@@ -25,6 +29,7 @@ public:
     int releases = 0;
     bool held = false;
     bool hint = false;
+    std::string last_what;
 };
 
 void test_sleep_waits_for_ready()
@@ -87,6 +92,35 @@ void test_control_lines()
     CHECK(daemon.spawns() == 1);
     CHECK(latch::control_reply(daemon, "status") == "OK locked 0\n");
     CHECK(latch::control_reply(daemon, "nope") == "ERR unknown\n");
+    CHECK(latch::control_reply(daemon, "reload") == "ERR reload unavailable\n");
+}
+
+void test_child_exit_unlocks()
+{
+    FakeLogin1 login;
+    int spawned = 0;
+    latch::Config config;
+    auto now = std::chrono::steady_clock::time_point{};
+    latch::SessionDaemon daemon(config, login, [&] { ++spawned; }, [&] { return now; });
+    daemon.on_lock_request();
+    CHECK(daemon.locked());
+    daemon.on_child_ready();
+    now += std::chrono::seconds(9);
+    CHECK(latch::control_reply(daemon, "status\n") == "OK locked 9\n");
+    daemon.on_child_exited();
+    CHECK(!daemon.locked());
+    CHECK(!login.hint);
+    daemon.on_lock_request();
+    CHECK(spawned == 2);
+
+    daemon.set_reload([&]() -> std::expected<latch::Config, std::string> {
+        latch::Config next = config;
+        next.logind.inhibit_sleep = false;
+        next.logind.inhibit_shutdown = false;
+        return next;
+    });
+    CHECK(latch::control_reply(daemon, "reload\r\n") == "OK\n");
+    CHECK(!login.held);
 }
 
 } // namespace
@@ -97,6 +131,7 @@ int main()
     test_resume_respawns();
     test_unlock_signal_is_ignored();
     test_control_lines();
+    test_child_exit_unlocks();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

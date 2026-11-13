@@ -1,7 +1,9 @@
 #include "check.hpp"
 #include "scale.hpp"
 
+#include <cstdint>
 #include <iostream>
+#include <limits>
 
 int main()
 {
@@ -21,6 +23,17 @@ int main()
 
     CHECK(!latch::plan_scale(10, 10, 0, 1).has_value());
     CHECK(!latch::plan_scale(10, 10, std::nullopt, 0).has_value());
+    CHECK(!latch::plan_scale(0, 10, std::nullopt, 1).has_value());
+    CHECK(!latch::plan_scale(10, -1, std::nullopt, 1).has_value());
+
+    const auto rounded = latch::plan_scale(1280, 10, 140, 1);
+    CHECK(rounded.has_value());
+    CHECK(rounded->buffer_width == 1493);
+    const auto half = latch::plan_scale(1, 1, 60, 1);
+    CHECK(half.has_value());
+    CHECK(half->buffer_width == 1);
+    CHECK(!latch::plan_scale(100000, 100000, std::nullopt, 1).has_value());
+    CHECK(!latch::plan_scale(std::numeric_limits<int>::max(), 10, std::nullopt, 2).has_value());
 
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

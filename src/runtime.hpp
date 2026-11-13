@@ -1,13 +1,19 @@
 #pragma once
 
 #include "compiler.hpp"
-#include "config.hpp"
+#include "control.hpp"
 
+#include <expected>
+#include <filesystem>
+#include <functional>
 #include <string>
 
 namespace latch {
 
-int run_daemon(const Config& config);
-bool ask_daemon(const std::string& command, std::string& reply);
+struct Config;
+
+int run_daemon(const Config& config,
+               std::function<std::expected<Config, std::string>()> reload = {},
+               std::filesystem::path lock_program = {});
 
 } // namespace latch

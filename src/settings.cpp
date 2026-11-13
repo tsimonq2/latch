@@ -1,6 +1,7 @@
 #include "settings.hpp"
 
 #include "contrast.hpp"
+#include "control.hpp"
 #include "lock_view.hpp"
 
 #include <QCheckBox>
@@ -17,6 +18,11 @@
 #include <QVBoxLayout>
 
 #include <fstream>
+
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace latch {
 namespace {
@@ -198,13 +204,28 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         std::filesystem::remove(path, ec);
         return {};
     }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
+    const auto pattern = (dir / "config.yaml.XXXXXX").string();
+    std::string temporary = pattern;
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) {
         return std::unexpected("cannot write " + path.string());
     }
-    out << *yaml;
-    out.close();
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    const auto written = write(fd, yaml->data(), yaml->size());
+    const bool synced = written == static_cast<ssize_t>(yaml->size()) && fsync(fd) == 0;
+    if (close(fd) != 0 || !synced) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
     return {};
 }
 
@@ -243,7 +264,10 @@ void SettingsWindow::save()
 {
     if (auto wrote = model_.save(home_); !wrote) {
         QMessageBox::warning(this, QStringLiteral("Latch Settings"), QString::fromStdString(wrote.error()));
+        return;
     }
+    std::string reply;
+    (void)ask_daemon("reload", reply);
 }
 
 void SettingsWindow::build()
@@ -319,15 +343,6 @@ void SettingsWindow::build()
         refresh();
     });
 
-    auto* intro = new QCheckBox(QStringLiteral("Fade the clock in"));
-    intro->setChecked(model_.desired().ui.intro);
-    look_form->addRow(intro);
-    connect(intro, &QCheckBox::toggled, this, [this](bool on) { model_.desired().ui.intro = on; });
-
-    auto* reveal = new QCheckBox(QStringLiteral("Show characters while typing"));
-    reveal->setChecked(model_.desired().ui.reveal);
-    look_form->addRow(reveal);
-    connect(reveal, &QCheckBox::toggled, this, [this](bool on) { model_.desired().ui.reveal = on; });
     tabs_->addTab(look, QStringLiteral("Look"));
 
     auto* unlock = new QWidget;
@@ -367,17 +382,7 @@ void SettingsWindow::build()
     resume->setChecked(model_.desired().logind.relock_on_resume);
     when_form->addRow(resume);
     connect(resume, &QCheckBox::toggled, this, [this](bool on) { model_.desired().logind.relock_on_resume = on; });
-    auto* idle = new QSlider(Qt::Horizontal);
-    idle->setRange(0, 120);
-    idle->setValue(model_.desired().idle.timeout_sec / 60);
-    when_form->addRow("Idle minutes (0 is off)", idle);
-    connect(idle, &QSlider::valueChanged, this,
-            [this](int minutes) { model_.desired().idle.timeout_sec = minutes * 60; });
-    auto* claim = new QCheckBox(QStringLiteral("Also answer the legacy screensaver name"));
-    claim->setChecked(model_.desired().dbus.claim_screensaver);
-    when_form->addRow(claim);
-    connect(claim, &QCheckBox::toggled, this, [this](bool on) { model_.desired().dbus.claim_screensaver = on; });
-    auto* honor = new QCheckBox(QStringLiteral("Allow unlock without a password when another program asks"));
+    auto* honor = new QCheckBox(QStringLiteral("Allow unlock without a password when logind asks"));
     honor->setChecked(model_.desired().logind.honor_unlock_signal);
     when_form->addRow(honor);
     connect(honor, &QCheckBox::toggled, this, [this](bool on) { model_.desired().logind.honor_unlock_signal = on; });

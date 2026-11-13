@@ -14,32 +14,35 @@ constexpr std::uintmax_t kMaxBytes = 256 * 1024;
 
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path)
 {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return std::unexpected("cannot read " + path.string());
-    }
-    if (size > kMaxBytes) {
-        return std::unexpected(path.string() + " is larger than 256 KiB");
-    }
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) {
         return std::unexpected("cannot read " + path.string());
     }
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
+    std::string data(static_cast<std::size_t>(kMaxBytes) + 1, '\0');
+    in.read(data.data(), static_cast<std::streamsize>(data.size()));
+    if (in.bad()) {
+        return std::unexpected("cannot read " + path.string());
+    }
+    const auto got = static_cast<std::size_t>(in.gcount());
+    if (got > kMaxBytes) {
+        return std::unexpected(path.string() + " is larger than 256 KiB");
+    }
+    data.resize(got);
+    return data;
 }
 
-std::expected<void, std::string> check_depth(const YAML::Node& node, int depth)
+std::expected<void, std::string> check_depth(const YAML::Node& node, int depth, int& visited)
 {
+    if (++visited > 10000) {
+        return std::unexpected("config is too large");
+    }
     if (depth > 8) {
         return std::unexpected("config nesting is deeper than 8");
     }
     if (node.IsMap() || node.IsSequence()) {
         for (auto it = node.begin(); it != node.end(); ++it) {
             const YAML::Node& child = node.IsMap() ? it->second : *it;
-            if (auto deeper = check_depth(child, depth + 1); !deeper) {
+            if (auto deeper = check_depth(child, depth + 1, visited); !deeper) {
                 return deeper;
             }
         }
@@ -65,7 +68,8 @@ std::expected<YAML::Node, std::string> parse_document(const std::filesystem::pat
     if (!node.IsMap()) {
         return std::unexpected(path.string() + ": config must be a mapping");
     }
-    if (auto depth = check_depth(node, 1); !depth) {
+    int visited = 0;
+    if (auto depth = check_depth(node, 1, visited); !depth) {
         return std::unexpected(path.string() + ": " + depth.error());
     }
     return node;
@@ -173,16 +177,19 @@ std::expected<void, std::string> reject_unknown(const YAML::Node& map,
                                                 const std::string& where)
 {
     for (auto it = map.begin(); it != map.end(); ++it) {
-        const auto key = it->first.as<std::string>();
+        auto key = as_type<std::string>(it->first, where);
+        if (!key) {
+            return std::unexpected(key.error());
+        }
         bool ok = false;
         for (const char* known_key : known) {
-            if (key == known_key) {
+            if (*key == known_key) {
                 ok = true;
                 break;
             }
         }
         if (!ok) {
-            return std::unexpected(where + " has unknown key " + key);
+            return std::unexpected(where + " has unknown key " + *key);
         }
     }
     return {};
@@ -453,8 +460,11 @@ std::expected<void, std::string> apply_document(Config& config,
                 return std::unexpected("ui.outputs must be a mapping");
             }
             for (auto it = outputs.begin(); it != outputs.end(); ++it) {
-                const auto name = it->first.as<std::string>();
-                if (auto step = apply_output(config.ui.outputs[name], it->second, "ui.outputs." + name, origin, who);
+                auto name = as_type<std::string>(it->first, "ui.outputs");
+                if (!name) {
+                    return std::unexpected(name.error());
+                }
+                if (auto step = apply_output(config.ui.outputs[*name], it->second, "ui.outputs." + *name, origin, who);
                     !step) {
                     return step;
                 }
@@ -516,7 +526,12 @@ std::expected<Loaded, std::string> load_config(const LoadRequest& request)
 {
     Loaded loaded;
     if (request.only_file) {
-        if (auto step = apply_path(loaded.config, loaded.origin, *request.only_file, Origin::User); !step) {
+        auto document = parse_document(*request.only_file);
+        if (!document) {
+            return std::unexpected(document.error());
+        }
+        if (auto step = apply_document(loaded.config, loaded.origin, *document, Origin::User, *request.only_file);
+            !step) {
             return std::unexpected(step.error());
         }
         return loaded;
@@ -723,26 +738,31 @@ std::expected<std::string, std::string> sparse_overrides(const Config& desired, 
         if (!changed_outputs.empty()) {
             doc << YAML::Key << "outputs" << YAML::Value << YAML::BeginMap;
             for (const auto& name : changed_outputs) {
-                const OutputOverride empty;
                 const auto it = desired.ui.outputs.find(name);
-                const OutputOverride& over = it == desired.ui.outputs.end() ? empty : it->second;
+                if (it == desired.ui.outputs.end()) {
+                    continue;
+                }
+                const OutputOverride empty;
+                const auto base_it = baseline.ui.outputs.find(name);
+                const OutputOverride& base = base_it == baseline.ui.outputs.end() ? empty : base_it->second;
+                const OutputOverride& over = it->second;
                 doc << YAML::Key << name << YAML::Value << YAML::BeginMap;
-                if (over.image) {
+                if (over.image && over.image != base.image) {
                     emit_string(doc, "image", *over.image);
                 }
-                if (over.background) {
+                if (over.background && over.background != base.background) {
                     emit_string(doc, "background", *over.background);
                 }
-                if (over.foreground) {
+                if (over.foreground && over.foreground != base.foreground) {
                     emit_string(doc, "foreground", *over.foreground);
                 }
-                if (over.accent) {
+                if (over.accent && over.accent != base.accent) {
                     emit_string(doc, "accent", *over.accent);
                 }
-                if (over.error) {
+                if (over.error && over.error != base.error) {
                     emit_string(doc, "error", *over.error);
                 }
-                if (over.form) {
+                if (over.form && over.form != base.form) {
                     emit_string(doc, "form", *over.form == OutputForm::Field ? "field" : "clock");
                 }
                 doc << YAML::EndMap;
@@ -803,8 +823,20 @@ std::string print_config(const Loaded& loaded, bool show_origin)
         if (over.background) {
             line("ui.outputs." + name + ".background", *over.background);
         }
+        if (over.foreground) {
+            line("ui.outputs." + name + ".foreground", *over.foreground);
+        }
+        if (over.accent) {
+            line("ui.outputs." + name + ".accent", *over.accent);
+        }
+        if (over.error) {
+            line("ui.outputs." + name + ".error", *over.error);
+        }
         if (over.image) {
             line("ui.outputs." + name + ".image", *over.image);
+        }
+        if (over.form) {
+            line("ui.outputs." + name + ".form", *over.form == OutputForm::Field ? "field" : "clock");
         }
     }
     return out.str();

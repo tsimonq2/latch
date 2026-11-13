@@ -1,87 +1,173 @@
 #include "auth.hpp"
 
+#include "auth_test.hpp"
+#include "secret.hpp"
+
 #include <security/pam_appl.h>
 
 #include <pwd.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace latch {
 namespace {
 
 struct Conversation {
-    std::string password;
+    SecretBuffer password;
 };
 
-int converse(int count, const pam_message** messages, pam_response** responses, void* data)
+bool service_name_ok(const std::string& service)
 {
-    auto* conversation = static_cast<Conversation*>(data);
-    if (count <= 0 || messages == nullptr || responses == nullptr) {
-        return PAM_CONV_ERR;
+    if (service.empty() || service == "." || service == "..") {
+        return false;
     }
-    *responses = static_cast<pam_response*>(calloc(static_cast<size_t>(count), sizeof(pam_response)));
-    if (*responses == nullptr) {
-        return PAM_BUF_ERR;
-    }
-    for (int i = 0; i < count; ++i) {
-        const int style = messages[i]->msg_style;
-        if (style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON) {
-            (*responses)[i].resp = strdup(conversation->password.c_str());
-        } else {
-            (*responses)[i].resp = strdup("");
-        }
-        if ((*responses)[i].resp == nullptr) {
-            return PAM_BUF_ERR;
+    for (unsigned char c : service) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
+                        c == '_' || c == '-';
+        if (!ok) {
+            return false;
         }
     }
-    return PAM_SUCCESS;
+    return true;
 }
 
-void wipe(std::string& text)
+void free_responses(pam_response* responses, int count)
 {
-    if (!text.empty()) {
-        explicit_bzero(text.data(), text.size());
-        text.clear();
+    if (responses == nullptr) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (responses[i].resp != nullptr) {
+            explicit_bzero(responses[i].resp, std::strlen(responses[i].resp));
+            free(responses[i].resp);
+            responses[i].resp = nullptr;
+        }
+    }
+    free(responses);
+}
+
+bool lookup_user_real(std::string& name)
+{
+    std::vector<char> buf(1024);
+    passwd storage{};
+    passwd* result = nullptr;
+    while (true) {
+        const int rc = getpwuid_r(geteuid(), &storage, buf.data(), buf.size(), &result);
+        if (rc == ERANGE) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        if (rc != 0 || result == nullptr || result->pw_name == nullptr || result->pw_name[0] == '\0') {
+            return false;
+        }
+        name = result->pw_name;
+        return true;
     }
 }
+
+const PamCalls kRealCalls{
+    pam_start, pam_authenticate, pam_acct_mgmt, pam_setcred, pam_end, pam_strerror, lookup_user_real,
+};
 
 } // namespace
 
-AuthResult authenticate_user(const std::string& service, std::string_view password, bool reject_empty)
+int pam_conversation(int count, const pam_message** messages, pam_response** responses, void* data)
+{
+    auto* conversation = static_cast<Conversation*>(data);
+    if (count <= 0 || messages == nullptr || responses == nullptr || conversation == nullptr) {
+        return PAM_CONV_ERR;
+    }
+    *responses = nullptr;
+    auto* allocated = static_cast<pam_response*>(calloc(static_cast<size_t>(count), sizeof(pam_response)));
+    if (allocated == nullptr) {
+        return PAM_BUF_ERR;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (messages[i] == nullptr) {
+            free_responses(allocated, i);
+            return PAM_CONV_ERR;
+        }
+        const int style = messages[i]->msg_style;
+        if (style == PAM_TEXT_INFO || style == PAM_ERROR_MSG) {
+            continue;
+        }
+        if (style != PAM_PROMPT_ECHO_OFF) {
+            free_responses(allocated, i);
+            return PAM_CONV_ERR;
+        }
+        const auto secret = conversation->password.view();
+        allocated[i].resp = static_cast<char*>(malloc(secret.size() + 1));
+        if (allocated[i].resp == nullptr) {
+            free_responses(allocated, i);
+            return PAM_BUF_ERR;
+        }
+        if (!secret.empty()) {
+            std::memcpy(allocated[i].resp, secret.data(), secret.size());
+        }
+        allocated[i].resp[secret.size()] = '\0';
+    }
+    *responses = allocated;
+    return PAM_SUCCESS;
+}
+
+AuthResult authenticate_with(const PamCalls& calls,
+                             const std::string& service,
+                             std::string_view password,
+                             bool reject_empty)
 {
     AuthResult result;
     if (reject_empty && password.empty()) {
         result.message = "empty password";
         return result;
     }
+    if (!service_name_ok(service)) {
+        result.message = "invalid pam service";
+        return result;
+    }
+    std::string user;
+    if (calls.lookup_user == nullptr || !calls.lookup_user(user)) {
+        result.message = "cannot resolve current user";
+        return result;
+    }
     Conversation conversation;
-    conversation.password.assign(password.begin(), password.end());
-    const passwd* entry = getpwuid(geteuid());
-    const char* user = entry && entry->pw_name ? entry->pw_name : "root";
-    pam_conv conv{converse, &conversation};
+    if (!password.empty() && !conversation.password.append_utf8(password)) {
+        result.message = "password is too long";
+        return result;
+    }
+    pam_conv conv{pam_conversation, &conversation};
     pam_handle_t* handle = nullptr;
-    const int started = pam_start(service.c_str(), user, &conv, &handle);
+    const int started = calls.start(service.c_str(), user.c_str(), &conv, &handle);
     if (started != PAM_SUCCESS) {
-        wipe(conversation.password);
         result.message = "pam_start failed";
         return result;
     }
-    const int authenticated = pam_authenticate(handle, 0);
+    const int authenticated = calls.authenticate(handle, 0);
+    conversation.password.wipe();
     int account = PAM_SUCCESS;
     if (authenticated == PAM_SUCCESS) {
-        account = pam_acct_mgmt(handle, 0);
+        account = calls.acct(handle, 0);
     }
     if (authenticated == PAM_SUCCESS && account == PAM_SUCCESS) {
-        pam_setcred(handle, PAM_ESTABLISH_CRED);
+        calls.setcred(handle, PAM_REINITIALIZE_CRED);
         result.ok = true;
     } else {
-        result.message = pam_strerror(handle, authenticated != PAM_SUCCESS ? authenticated : account);
+        const int err = authenticated != PAM_SUCCESS ? authenticated : account;
+        const char* text = calls.strerror != nullptr ? calls.strerror(handle, err) : nullptr;
+        result.message = text != nullptr ? text : "authentication failed";
     }
-    pam_end(handle, result.ok ? PAM_SUCCESS : authenticated);
-    wipe(conversation.password);
+    const int status = result.ok ? PAM_SUCCESS : (authenticated != PAM_SUCCESS ? authenticated : account);
+    calls.end(handle, status);
     return result;
+}
+
+AuthResult authenticate_user(const std::string& service, std::string_view password, bool reject_empty)
+{
+    return authenticate_with(kRealCalls, service, password, reject_empty);
 }
 
 } // namespace latch

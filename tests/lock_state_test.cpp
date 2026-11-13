@@ -113,6 +113,26 @@ void test_missing_global()
     CHECK(machine.exit_code() == 3);
 }
 
+void test_no_outputs_after_sync()
+{
+    latch::LockMachine waiting;
+    waiting.lock_granted(true);
+    CHECK(!waiting.secure());
+    waiting.note_outputs_known();
+    CHECK(waiting.secure());
+
+    latch::LockMachine removed;
+    removed.output_appeared(4);
+    removed.note_surface(4);
+    removed.note_outputs_known();
+    removed.lock_granted(true);
+    CHECK(!removed.secure());
+    removed.output_removed(4);
+    CHECK(removed.secure());
+    removed.output_removed(99);
+    CHECK(removed.secure());
+}
+
 } // namespace
 
 int main()
@@ -122,6 +142,7 @@ int main()
     test_finished();
     test_slot();
     test_missing_global();
+    test_no_outputs_after_sync();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

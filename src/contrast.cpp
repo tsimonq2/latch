@@ -1,7 +1,7 @@
 #include "contrast.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <cstdlib>
 
 namespace latch {
 namespace {
@@ -22,6 +22,7 @@ int hex_nibble(char c)
 
 double channel(int value)
 {
+    value = std::clamp(value, 0, 255);
     const double s = static_cast<double>(value) / 255.0;
     if (s <= 0.04045) {
         return s / 12.92;
@@ -58,9 +59,7 @@ double contrast_ratio(Rgb foreground, Rgb background)
     double lighter = luminance(foreground);
     double darker = luminance(background);
     if (lighter < darker) {
-        const double swap = lighter;
-        lighter = darker;
-        darker = swap;
+        std::swap(lighter, darker);
     }
     return (lighter + 0.05) / (darker + 0.05);
 }

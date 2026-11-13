@@ -1,70 +1,174 @@
 #include "daemon.hpp"
 
-namespace latch {
+#include <utility>
 
-SessionDaemon::SessionDaemon(Config config, Login1& login, Spawn spawn)
+namespace latch {
+namespace {
+
+std::string one_line(std::string text)
+{
+    for (char& c : text) {
+        if (c == '\n' || c == '\r') {
+            c = ' ';
+        }
+    }
+    return text;
+}
+
+} // namespace
+
+SessionDaemon::SessionDaemon(Config config, Login1& login, Spawn spawn, Clock clock)
     : config_(std::move(config))
     , login_(login)
     , spawn_(std::move(spawn))
+    , clock_(std::move(clock))
 {
-    if (config_.logind.inhibit_sleep || config_.logind.inhibit_shutdown) {
-        holding_ = login_.inhibit();
+    if (!clock_) {
+        clock_ = [] { return std::chrono::steady_clock::now(); };
     }
+    if (wants_inhibit()) {
+        acquire();
+    }
+}
+
+std::string SessionDaemon::inhibit_what() const
+{
+    const bool sleep = config_.logind.inhibit_sleep;
+    const bool shutdown = config_.logind.inhibit_shutdown;
+    if (sleep && shutdown) {
+        return "sleep:shutdown";
+    }
+    if (sleep) {
+        return "sleep";
+    }
+    if (shutdown) {
+        return "shutdown";
+    }
+    return {};
+}
+
+bool SessionDaemon::wants_inhibit() const
+{
+    return !inhibit_what().empty();
+}
+
+void SessionDaemon::acquire()
+{
+    const auto what = inhibit_what();
+    if (what.empty()) {
+        return;
+    }
+    if (holding_ && held_what_ == what) {
+        return;
+    }
+    if (holding_) {
+        login_.release();
+        holding_ = false;
+        held_what_.clear();
+    }
+    holding_ = login_.inhibit(what);
+    if (holding_) {
+        held_what_ = what;
+    }
+}
+
+void SessionDaemon::drop()
+{
+    if (!holding_) {
+        return;
+    }
+    login_.release();
+    holding_ = false;
+    held_what_.clear();
 }
 
 void SessionDaemon::spawn_if_needed()
 {
-    if (locked_) {
+    if (locked_ && saw_ready_) {
+        return;
+    }
+    if (locked_ && !saw_ready_) {
         return;
     }
     ++spawns_;
     locked_ = true;
-    locked_for_ = 0;
     saw_ready_ = false;
+    locked_since_ = clock_();
     if (spawn_) {
         spawn_();
     }
 }
 
-void SessionDaemon::on_prepare_sleep(bool sleeping, bool child_alive)
+void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bool relock)
 {
-    if (sleeping) {
-        if (child_alive || locked_) {
-            if (holding_) {
-                login_.release();
-                holding_ = false;
-            }
+    if (starting) {
+        if (!enabled) {
+            drop();
             return;
         }
+        if (child_alive && saw_ready_) {
+            drop();
+            return;
+        }
+        if (child_alive && !saw_ready_) {
+            release_pending_ = true;
+            return;
+        }
+        locked_ = false;
+        saw_ready_ = false;
         release_pending_ = true;
         spawn_if_needed();
         return;
     }
-    if (!holding_ && (config_.logind.inhibit_sleep || config_.logind.inhibit_shutdown)) {
-        holding_ = login_.inhibit();
+    release_pending_ = false;
+    if (wants_inhibit()) {
+        acquire();
     }
-    if (config_.logind.relock_on_resume && !child_alive && !locked_) {
-        spawn_if_needed();
+    if (!child_alive) {
+        locked_ = false;
+        saw_ready_ = false;
+        if (relock && config_.logind.relock_on_resume) {
+            spawn_if_needed();
+        }
     }
+}
+
+void SessionDaemon::on_prepare_sleep(bool sleeping, bool child_alive)
+{
+    on_prepare(sleeping, child_alive, config_.logind.inhibit_sleep, true);
+}
+
+void SessionDaemon::on_prepare_shutdown(bool shutting_down, bool child_alive)
+{
+    on_prepare(shutting_down, child_alive, config_.logind.inhibit_shutdown, false);
 }
 
 void SessionDaemon::on_child_ready()
 {
     saw_ready_ = true;
     locked_ = true;
+    locked_since_ = clock_();
     login_.set_locked(true);
-    if (release_pending_ && holding_) {
-        login_.release();
-        holding_ = false;
+    if (release_pending_) {
+        drop();
         release_pending_ = false;
+    }
+}
+
+void SessionDaemon::on_child_exited()
+{
+    const bool was_locked = locked_ || saw_ready_;
+    locked_ = false;
+    saw_ready_ = false;
+    if (was_locked) {
+        login_.set_locked(false);
     }
 }
 
 void SessionDaemon::on_ready_timeout()
 {
-    if (release_pending_ && holding_) {
-        login_.release();
-        holding_ = false;
+    if (release_pending_) {
+        drop();
         release_pending_ = false;
     }
 }
@@ -78,7 +182,26 @@ void SessionDaemon::on_unlock_signal()
 {
     if (config_.logind.honor_unlock_signal) {
         locked_ = false;
+        saw_ready_ = false;
         login_.set_locked(false);
+    }
+}
+
+void SessionDaemon::set_reload(Reload reload)
+{
+    reload_ = std::move(reload);
+}
+
+void SessionDaemon::apply_config(Config next)
+{
+    config_ = std::move(next);
+    if (release_pending_) {
+        return;
+    }
+    if (wants_inhibit()) {
+        acquire();
+    } else {
+        drop();
     }
 }
 
@@ -93,11 +216,20 @@ std::string SessionDaemon::on_line(std::string_view line)
     }
     if (line == "status") {
         if (locked_) {
-            return "OK locked " + std::to_string(locked_for_) + "\n";
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(clock_() - locked_since_).count();
+            return "OK locked " + std::to_string(seconds < 0 ? 0 : seconds) + "\n";
         }
         return "OK unlocked\n";
     }
     if (line == "reload") {
+        if (!reload_) {
+            return "ERR reload unavailable\n";
+        }
+        auto next = reload_();
+        if (!next) {
+            return "ERR " + one_line(next.error()) + "\n";
+        }
+        apply_config(std::move(*next));
         return "OK\n";
     }
     return "ERR unknown\n";
@@ -111,6 +243,11 @@ int SessionDaemon::spawns() const
 bool SessionDaemon::locked() const
 {
     return locked_;
+}
+
+bool SessionDaemon::release_pending() const
+{
+    return release_pending_;
 }
 
 std::string control_reply(SessionDaemon& daemon, std::string_view line)
