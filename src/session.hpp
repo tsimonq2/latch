@@ -29,6 +29,8 @@ struct SessionRequest {
     int ready_fd = -1;
     std::function<bool(std::string_view password)> authenticate;
     std::function<void(const PaintRequest& request, uint8_t* pixels, int stride)> paint;
+    std::function<void()> on_ready;
+    std::function<void()> on_unlock;
 };
 
 // Connects to WAYLAND_DISPLAY and stays there until the session unlocks,

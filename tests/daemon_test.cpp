@@ -44,6 +44,9 @@ void test_sleep_waits_for_ready()
     daemon.on_prepare_sleep(false, true);
     CHECK(login.held);
     CHECK(spawned == 1);
+    daemon.on_prepare_sleep(true, false);
+    daemon.on_ready_timeout();
+    CHECK(!login.held);
 }
 
 void test_resume_respawns()

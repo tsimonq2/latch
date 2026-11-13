@@ -60,6 +60,15 @@ void SessionDaemon::on_child_ready()
     }
 }
 
+void SessionDaemon::on_ready_timeout()
+{
+    if (release_pending_ && holding_) {
+        login_.release();
+        holding_ = false;
+        release_pending_ = false;
+    }
+}
+
 void SessionDaemon::on_lock_request()
 {
     spawn_if_needed();

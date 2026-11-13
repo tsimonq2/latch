@@ -1,0 +1,3 @@
+# Latch checks the password of the person at the keyboard.
+@include common-auth
+@include common-account

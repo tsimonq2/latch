@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Latch
+Exec=latch daemon
+Icon=system-lock-screen
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

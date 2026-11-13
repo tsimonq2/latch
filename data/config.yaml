@@ -1,0 +1,31 @@
+version: 1
+auth:
+  pam_service: latch
+  reject_empty: true
+  fail_delay_ms: 0
+logind:
+  inhibit_sleep: true
+  inhibit_shutdown: true
+  relock_on_resume: true
+  honor_unlock_signal: false
+  emit_unlock_signal: false
+idle:
+  timeout_sec: 0
+dbus:
+  claim_screensaver: false
+ui:
+  form: focused
+  reveal: false
+  cursor_hide_ms: 5000
+  clock_format: "%H:%M"
+  date_format: "%A, %B %-d"
+  prompt: Password
+  fail_text: Try again
+  other_output_text: Unlock on the keyboard screen
+  font: ""
+  image: ""
+  intro: true
+  background: "#1a1c1e"
+  foreground: "#f2f4f5"
+  accent: "#4c8dff"
+  error: "#ffb4ab"

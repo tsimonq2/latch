@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Latch Settings
+Comment=Configure Latch
+Exec=latch settings
+Icon=system-lock-screen
+Terminal=false
+Categories=Settings;DesktopSettings;Security;

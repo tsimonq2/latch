@@ -170,12 +170,16 @@ void repaint(Client& client)
 
 void maybe_ready(Client& client)
 {
-    if (client.ready_sent || !client.machine.secure() || client.request.ready_fd < 0) {
+    if (client.ready_sent || !client.machine.secure()) {
         return;
     }
-    const char byte = '\n';
-    if (write(client.request.ready_fd, &byte, 1) == 1) {
-        client.ready_sent = true;
+    client.ready_sent = true;
+    if (client.request.ready_fd >= 0) {
+        const char byte = '\n';
+        (void)write(client.request.ready_fd, &byte, 1);
+    }
+    if (client.request.on_ready) {
+        client.request.on_ready();
     }
 }
 
@@ -280,6 +284,9 @@ void submit_password(Client& client)
     }
     if (!client.machine.request_unlock() || !client.lock) {
         return;
+    }
+    if (client.request.on_unlock) {
+        client.request.on_unlock();
     }
     ext_session_lock_v1_unlock_and_destroy(client.lock);
     client.lock = nullptr;

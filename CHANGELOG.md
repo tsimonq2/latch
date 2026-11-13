@@ -11,3 +11,4 @@ The format follows Keep a Changelog, and the version number follows Semantic Ver
 - Wayland session locker using `ext-session-lock-v1`, Qt 6, and PAM.
 - XDG configuration with a system file as the fallback for a sparse user file.
 - Settings window, logind sleep inhibit, and a per-user daemon.
+- Manual pages `latch(1)` and `latch(5)`.

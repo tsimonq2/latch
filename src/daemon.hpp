@@ -27,6 +27,7 @@ public:
 
     void on_prepare_sleep(bool sleeping, bool child_alive);
     void on_child_ready();
+    void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();
     std::string on_line(std::string_view line);

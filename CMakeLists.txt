@@ -129,6 +129,49 @@ target_include_directories(daemon_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests
 latch_warnings(daemon_test)
 add_test(NAME daemon COMMAND daemon_test)
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
+
+qt_add_executable(latch src/main.cpp src/runtime.cpp)
+target_link_libraries(latch PRIVATE latch_ui latch_auth latch_daemon latch_version Qt6::Widgets Qt6::DBus)
+if(TARGET PkgConfig::SYSTEMD)
+    target_link_libraries(latch PRIVATE PkgConfig::SYSTEMD)
+    target_compile_definitions(latch PRIVATE LATCH_HAVE_SYSTEMD=1)
+endif()
+latch_warnings(latch)
+
+add_test(NAME cli_version COMMAND latch --version)
+set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.1\\.0")
+add_test(NAME cli_config COMMAND latch --print-config)
+set_tests_properties(cli_config PROPERTIES PASS_REGULAR_EXPRESSION "ui\\.prompt=Password")
+
+find_program(SCDOC scdoc REQUIRED)
+set(LATCH_MAN1 ${CMAKE_CURRENT_BINARY_DIR}/latch.1)
+set(LATCH_MAN5 ${CMAKE_CURRENT_BINARY_DIR}/latch.5)
+add_custom_command(
+    OUTPUT ${LATCH_MAN1}
+    COMMAND sh -c "${SCDOC} < ${CMAKE_CURRENT_SOURCE_DIR}/doc/latch.1.scd > ${LATCH_MAN1}"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/doc/latch.1.scd
+    VERBATIM)
+add_custom_command(
+    OUTPUT ${LATCH_MAN5}
+    COMMAND sh -c "${SCDOC} < ${CMAKE_CURRENT_SOURCE_DIR}/doc/latch.5.scd > ${LATCH_MAN5}"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/doc/latch.5.scd
+    VERBATIM)
+add_custom_target(latch_man ALL DEPENDS ${LATCH_MAN1} ${LATCH_MAN5})
+
+include(GNUInstallDirs)
+install(TARGETS latch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES ${LATCH_MAN1} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(FILES ${LATCH_MAN5} DESTINATION ${CMAKE_INSTALL_MANDIR}/man5)
+install(FILES data/latch.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
+install(FILES data/io.github.tsimonq2.latch.desktop data/io.github.tsimonq2.latch.settings.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/latch-autostart.desktop DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/autostart
+        RENAME io.github.tsimonq2.latch.desktop)
+install(FILES data/config.yaml DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/latch)
+install(FILES data/pam/latch DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/pam.d)
+
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
