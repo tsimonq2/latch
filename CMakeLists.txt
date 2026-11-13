@@ -119,6 +119,16 @@ target_include_directories(auth_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 latch_warnings(auth_test)
 add_test(NAME auth COMMAND auth_test)
 
+add_library(latch_daemon STATIC src/daemon.cpp src/logind.cpp)
+target_link_libraries(latch_daemon PUBLIC latch_config Qt6::DBus)
+latch_warnings(latch_daemon)
+
+add_executable(daemon_test tests/daemon_test.cpp)
+target_link_libraries(daemon_test PRIVATE latch_daemon)
+target_include_directories(daemon_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(daemon_test)
+add_test(NAME daemon COMMAND daemon_test)
+
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
