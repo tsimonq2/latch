@@ -38,7 +38,8 @@ On LXQt, set the Wayland lock command to *latch*.
 	Print whether the daemon thinks the session is locked.
 
 *reload*
-	Tell the daemon to reload. The next lock reads the files again.
+	Tell the daemon to read the config again. The lock state is kept.
+	Exit 1 when the daemon is not running.
 
 # OPTIONS
 

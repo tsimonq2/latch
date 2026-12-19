@@ -1,4 +1,5 @@
 build/
+build-qa/
 cmake-build-*/
 compile_commands.json
 *.o

@@ -32,15 +32,22 @@ window writes only the keys that differ.
 	Start the locker again if it is gone after resume. Default _true_.
 
 *logind.honor_unlock_signal*
-	Treat logind's Unlock signal as permission to drop the lock without
-	a password. Default _false_. Any program in the session can send
-	that signal.
+	Treat logind's Unlock signal as permission to drop the daemon's lock
+	record without a password. Default _false_. The signal is emitted by
+	systemd-logind, which a caller such as *loginctl unlock-session* can
+	ask for.
 
-*idle.timeout_sec*
-	Idle lock timeout. *0* leaves idle to the desktop. Default _0_.
+*logind.emit_unlock_signal*
+	After a password succeeds, call logind's *Unlock* method. Default
+	_false_.
 
-*dbus.claim_screensaver*
-	Also claim *org.freedesktop.ScreenSaver*. Default _false_.
+*auth.fail_delay_ms*
+	Milliseconds to wait after a rejected password before another try
+	is accepted. Default _0_.
+
+*idle.timeout_sec*, *dbus.claim_screensaver*, *ui.reveal*, *ui.intro*,
+*ui.cursor_hide_ms*
+	Accepted so an existing file still loads. Latch does not act on them.
 
 *ui.form*
 	*focused* or *all*. Default _focused_.
