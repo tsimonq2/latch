@@ -318,11 +318,12 @@ private:
             daemon_.on_child_exited();
             return;
         }
-        if (daemon_.on_child_crashed()) {
+        if (was_covered && daemon_.on_child_crashed()) {
             daemon_.on_lock_request();
             return;
         }
         if (!was_covered) {
+            daemon_.on_child_exited();
             finish_lock_clients("ERR lock failed\n");
         }
     }

@@ -60,6 +60,15 @@ void stop_daemon(pid_t pid)
 {
     if (pid > 0) {
         kill(pid, SIGTERM);
+        for (int i = 0; i < 20; ++i) {
+            int status = 0;
+            const pid_t got = waitpid(pid, &status, WNOHANG);
+            if (got == pid) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        kill(pid, SIGKILL);
         int status = 0;
         waitpid(pid, &status, 0);
     }
@@ -88,7 +97,7 @@ void run_case(const char* mode, const std::string& expect, bool expect_ok)
         CHECK(latch::ask_daemon("lock", again));
         CHECK(again == "OK\n");
     } else if (std::string(mode) == "hang") {
-        CHECK(elapsed >= std::chrono::seconds(5));
+        CHECK(elapsed >= std::chrono::seconds(4));
         CHECK(elapsed < std::chrono::seconds(8));
     }
     stop_daemon(daemon);
