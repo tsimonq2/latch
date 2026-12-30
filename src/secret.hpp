@@ -2,8 +2,14 @@
 
 #include "compiler.hpp"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
@@ -15,10 +21,14 @@ class SecretBuffer {
 public:
     static constexpr std::size_t capacity = 1024;
 
-    SecretBuffer() = default;
+    SecretBuffer() { lock_pages(); }
     SecretBuffer(const SecretBuffer&) = delete;
     SecretBuffer& operator=(const SecretBuffer&) = delete;
-    SecretBuffer(SecretBuffer&& other) noexcept { take(other); }
+    SecretBuffer(SecretBuffer&& other) noexcept
+    {
+        lock_pages();
+        take(other);
+    }
     SecretBuffer& operator=(SecretBuffer&& other) noexcept
     {
         if (this != &other) {
@@ -27,7 +37,11 @@ public:
         }
         return *this;
     }
-    ~SecretBuffer() { wipe(); }
+    ~SecretBuffer()
+    {
+        wipe();
+        unlock_pages();
+    }
 
     bool empty() const { return len_ == 0; }
     std::size_t size() const { return len_; }
@@ -41,11 +55,40 @@ public:
 
 private:
     void take(SecretBuffer& other);
+    void lock_pages();
+    void unlock_pages();
 
-    std::array<char, capacity> data_{};
+    alignas(4096) std::array<char, capacity> data_{};
     std::size_t len_ = 0;
     int codepoints_ = 0;
+    bool pages_locked_ = false;
 };
+
+inline void SecretBuffer::lock_pages()
+{
+    if (mlock(data_.data(), data_.size()) == 0) {
+        pages_locked_ = true;
+    } else if (errno == EAGAIN || errno == ENOMEM || errno == EPERM) {
+        static bool warned = false;
+        if (!warned) {
+            std::fprintf(stderr, "latch: mlock failed: %s\n", std::strerror(errno));
+            warned = true;
+        }
+    }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page > 0 && (reinterpret_cast<std::uintptr_t>(data_.data()) % static_cast<std::uintptr_t>(page)) == 0) {
+        (void)madvise(data_.data(), data_.size(), MADV_DONTDUMP);
+    }
+}
+
+inline void SecretBuffer::unlock_pages()
+{
+    if (!pages_locked_) {
+        return;
+    }
+    (void)munlock(data_.data(), data_.size());
+    pages_locked_ = false;
+}
 
 inline void SecretBuffer::take(SecretBuffer& other)
 {
