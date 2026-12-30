@@ -12,6 +12,7 @@
 
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -65,8 +66,12 @@ struct Client {
     std::vector<Output> outputs;
     SecretBuffer password;
     bool failed = false;
+    std::string fail_message;
+    std::string auth_message;
+    std::string last_clock_key;
     bool checking = false;
     bool caps_lock = false;
+    bool unlock_fd_active = false;
     wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool running = true;
@@ -80,6 +85,7 @@ struct Client {
     explicit Client(SessionRequest request_in)
         : request(std::move(request_in))
         , machine(request.require_lock)
+        , unlock_fd_active(request.unlock_fd >= 0)
     {
     }
 
@@ -232,6 +238,7 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     paint.show_field = paint.focused;
     paint.typed = client.password.codepoints();
     paint.failed = client.failed;
+    paint.fail_message = client.fail_message;
     paint.checking = client.checking;
     paint.caps_lock = client.caps_lock;
     if (client.request.paint) {
@@ -396,6 +403,18 @@ void make_lock_surface(Client& client, Output& output)
 
 void unlock_now(Client& client);
 
+bool run_auth_callback(const SessionRequest& request, std::string_view password, std::string& detail)
+{
+    detail.clear();
+    if (request.authenticate_detailed) {
+        return request.authenticate_detailed(password, detail);
+    }
+    if (request.authenticate) {
+        return request.authenticate(password);
+    }
+    return false;
+}
+
 void begin_auth(Client& client)
 {
     if (client.checking) {
@@ -403,6 +422,7 @@ void begin_auth(Client& client)
     }
     client.checking = true;
     client.failed = false;
+    client.fail_message.clear();
     SecretBuffer secret = std::move(client.password);
     client.password.wipe();
     repaint(client);
@@ -410,11 +430,13 @@ void begin_auth(Client& client)
         client.auth_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     }
     if (client.auth_fd < 0) {
-        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        std::string detail;
+        const bool ok = run_auth_callback(client.request, secret.view(), detail);
         client.checking = false;
         client.auth_ok.store(ok);
         if (!ok) {
             client.failed = true;
+            client.fail_message = detail;
             repaint(client);
             return;
         }
@@ -425,9 +447,11 @@ void begin_auth(Client& client)
         client.auth_thread.join();
     }
     client.auth_thread = std::thread([&client, secret = std::move(secret)]() mutable {
-        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        std::string detail;
+        const bool ok = run_auth_callback(client.request, secret.view(), detail);
         secret.wipe();
         client.auth_ok.store(ok);
+        client.auth_message = detail;
         const uint64_t one = 1;
         if (client.auth_fd >= 0) {
             (void)write(client.auth_fd, &one, sizeof one);
@@ -462,6 +486,7 @@ void finish_auth(Client& client)
     client.checking = false;
     if (!client.auth_ok.load()) {
         client.failed = true;
+        client.fail_message = client.auth_message;
         repaint(client);
         return;
     }
@@ -734,7 +759,13 @@ void sync_unlock(Client& client)
 
 int run_session(const SessionRequest& request)
 {
+    if (request.unlock_fd >= 0) {
+        (void)fcntl(request.unlock_fd, F_SETFD, FD_CLOEXEC);
+    }
     Client client(request);
+    if (client.request.clock_tick_key) {
+        client.last_clock_key = client.request.clock_tick_key();
+    }
     client.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     client.display = wl_display_connect(nullptr);
     if (client.display == nullptr) {
@@ -765,14 +796,23 @@ int run_session(const SessionRequest& request)
             break;
         }
         wl_display_flush(client.display);
-        pollfd fds[2] = {};
+        pollfd fds[3] = {};
         fds[0].fd = wl_display_get_fd(client.display);
         fds[0].events = POLLIN;
         nfds_t count = 1;
+        int auth_idx = -1;
+        int unlock_idx = -1;
         if (client.checking && client.auth_fd >= 0) {
-            fds[1].fd = client.auth_fd;
-            fds[1].events = POLLIN;
-            count = 2;
+            auth_idx = static_cast<int>(count);
+            fds[count].fd = client.auth_fd;
+            fds[count].events = POLLIN;
+            ++count;
+        }
+        if (client.unlock_fd_active && client.request.unlock_fd >= 0) {
+            unlock_idx = static_cast<int>(count);
+            fds[count].fd = client.request.unlock_fd;
+            fds[count].events = POLLIN;
+            ++count;
         }
         const int waited = poll(fds, count, 1000);
         if (waited > 0 && (fds[0].revents & POLLIN) != 0) {
@@ -789,10 +829,29 @@ int run_session(const SessionRequest& request)
             }
             client.running = false;
         }
-        if (client.running && client.checking && count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0) {
+        if (client.running && auth_idx >= 0 && waited > 0 && (fds[auth_idx].revents & POLLIN) != 0) {
             finish_auth(client);
-        } else if (client.running && waited == 0) {
-            repaint(client);
+        }
+        if (client.running && unlock_idx >= 0 && waited > 0 &&
+            (fds[unlock_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            char byte = 0;
+            const ssize_t n = read(client.request.unlock_fd, &byte, 1);
+            if (n == 1 && byte == 'U' && client.machine.saw_locked()) {
+                unlock_now(client);
+            } else if (n <= 0) {
+                client.unlock_fd_active = false;
+            }
+        }
+        if (client.running && waited == 0) {
+            if (client.request.clock_tick_key) {
+                const auto key = client.request.clock_tick_key();
+                if (key != client.last_clock_key) {
+                    client.last_clock_key = key;
+                    repaint(client);
+                }
+            } else {
+                repaint(client);
+            }
         }
     }
     sync_unlock(client);

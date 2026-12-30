@@ -4,12 +4,18 @@
 #include "config.hpp"
 #include "session.hpp"
 
+#include <QString>
 #include <QWidget>
 
+#include <string>
+
+class QDateTime;
 class QLabel;
 class QLineEdit;
 
 namespace latch {
+
+QString format_time_pattern(const std::string& format, const QDateTime& when);
 
 // The lock glass. The same widget is what the locker paints into a
 // lock-role surface and what Settings shows in its preview.
@@ -21,6 +27,7 @@ public:
     void set_clock(const QString& clock, const QString& date);
     void set_typed(int count);
     void set_failed(bool failed);
+    void set_fail_message(const QString& message);
     void set_checking(bool checking);
     void set_caps_lock(bool on);
     void set_focused(bool focused);
@@ -42,6 +49,7 @@ private:
     Config config_{};
     bool show_field_ = true;
     bool failed_ = false;
+    QString fail_message_;
     bool checking_ = false;
     bool focused_ = false;
     QLabel* clock_ = nullptr;
