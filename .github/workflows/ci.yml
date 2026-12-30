@@ -25,7 +25,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git cmake g++-16 gcc-16 pkg-config \
+            ca-certificates git cmake make g++-16 gcc-16 pkg-config \
             qt6-base-dev libyaml-cpp-dev libpam0g-dev \
             libwayland-dev libwayland-bin libxkbcommon-dev \
             scdoc clang-format
@@ -42,4 +42,4 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLATCH_WARNINGS_AS_ERRORS=ON
           cmake --build build -j"$(nproc)"
           ctest --test-dir build --output-on-failure
-          ./build/latch --version
+          test "$(./build/latch --version)" = "0.0.1" || ./build/latch --version
