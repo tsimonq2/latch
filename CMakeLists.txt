@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(latch VERSION 0.1.0 LANGUAGES CXX)
+project(latch VERSION 0.0.1 LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
     message(FATAL_ERROR "latch requires GCC 16 or newer (found ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION})")
@@ -166,7 +166,7 @@ endif()
 latch_warnings(latch)
 
 add_test(NAME cli_version COMMAND latch --version)
-set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.1\\.0")
+set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.0\\.1")
 add_test(NAME cli_config COMMAND latch --print-config)
 add_test(NAME cli_help COMMAND latch --help)
 add_test(NAME cli_missing_config COMMAND latch --config /nonexistent/latch.yaml)
