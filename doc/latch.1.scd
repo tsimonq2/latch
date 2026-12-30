@@ -39,7 +39,7 @@ On LXQt, set the Wayland lock command to *latch*.
 
 *reload*
 	Tell the daemon to read the config again. The lock state is kept.
-	Exit 1 when the daemon is not running.
+	Exit 1 when the daemon is not running or rejects the config.
 
 # OPTIONS
 
@@ -71,7 +71,7 @@ On LXQt, set the Wayland lock command to *latch*.
 
 1
 	*--require-lock* was set and this process did not become the lock,
-	or the daemon is not running for *status*.
+	or the daemon is not running or rejected *status* or *reload*.
 
 2
 	Wayland protocol error.

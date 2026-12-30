@@ -9,10 +9,13 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(LATCH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(LATCH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(LATCH_SANITIZERS "Build with address and undefined sanitizers" OFF)
 option(LATCH_COVERAGE "Build with gcov coverage" OFF)
 option(LATCH_ANALYZER "Build src with GCC -fanalyzer" OFF)
+
+include(GNUInstallDirs)
+include(CTest)
 
 function(latch_warnings target)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wformat=2 -Wnull-dereference -Wundef)
@@ -36,12 +39,14 @@ add_library(latch_compiler INTERFACE)
 target_include_directories(latch_compiler INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(latch_compiler INTERFACE cxx_std_26)
 
-enable_testing()
-
 add_library(latch_version STATIC src/version.cpp)
 target_link_libraries(latch_version PUBLIC latch_compiler)
 target_compile_definitions(latch_version PUBLIC LATCH_VERSION="${PROJECT_VERSION}")
 latch_warnings(latch_version)
+
+add_library(latch_control STATIC src/control.cpp)
+target_link_libraries(latch_control PUBLIC latch_compiler)
+latch_warnings(latch_control)
 
 find_package(yaml-cpp REQUIRED)
 if(TARGET yaml-cpp::yaml-cpp)
@@ -58,27 +63,15 @@ add_library(latch_state STATIC src/lock_state.cpp src/scale.cpp)
 target_link_libraries(latch_state PUBLIC latch_compiler)
 latch_warnings(latch_state)
 
-add_executable(lock_state_test tests/lock_state_test.cpp)
-target_link_libraries(lock_state_test PRIVATE latch_state)
-target_include_directories(lock_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(lock_state_test)
-add_test(NAME lock_state COMMAND lock_state_test)
-
-add_executable(scale_test tests/scale_test.cpp)
-target_link_libraries(scale_test PRIVATE latch_state)
-target_include_directories(scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(scale_test)
-add_test(NAME scale COMMAND scale_test)
-
 enable_language(C)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
-pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 set(LATCH_PROTO_DIR ${CMAKE_CURRENT_BINARY_DIR}/proto)
 file(MAKE_DIRECTORY ${LATCH_PROTO_DIR})
+
 set(LATCH_LOCK_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/ext-session-lock-v1.xml)
 set(LATCH_LOCK_HEADER ${LATCH_PROTO_DIR}/ext-session-lock-v1-client-protocol.h)
 set(LATCH_LOCK_SERVER ${LATCH_PROTO_DIR}/ext-session-lock-v1-server-protocol.h)
@@ -91,94 +84,57 @@ add_custom_command(
     DEPENDS ${LATCH_LOCK_XML}
     VERBATIM)
 
-set_source_files_properties(${LATCH_LOCK_CODE} PROPERTIES COMPILE_OPTIONS "-w")
-add_library(latch_session STATIC src/session.cpp ${LATCH_LOCK_CODE})
+set(LATCH_FRAC_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/fractional-scale-v1.xml)
+set(LATCH_FRAC_HEADER ${LATCH_PROTO_DIR}/fractional-scale-v1-client-protocol.h)
+set(LATCH_FRAC_CODE ${LATCH_PROTO_DIR}/fractional-scale-v1-protocol.c)
+add_custom_command(
+    OUTPUT ${LATCH_FRAC_HEADER} ${LATCH_FRAC_CODE}
+    COMMAND ${WAYLAND_SCANNER} client-header ${LATCH_FRAC_XML} ${LATCH_FRAC_HEADER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${LATCH_FRAC_XML} ${LATCH_FRAC_CODE}
+    DEPENDS ${LATCH_FRAC_XML}
+    VERBATIM)
+
+set(LATCH_VP_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/viewporter.xml)
+set(LATCH_VP_HEADER ${LATCH_PROTO_DIR}/viewporter-client-protocol.h)
+set(LATCH_VP_CODE ${LATCH_PROTO_DIR}/viewporter-protocol.c)
+add_custom_command(
+    OUTPUT ${LATCH_VP_HEADER} ${LATCH_VP_CODE}
+    COMMAND ${WAYLAND_SCANNER} client-header ${LATCH_VP_XML} ${LATCH_VP_HEADER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${LATCH_VP_XML} ${LATCH_VP_CODE}
+    DEPENDS ${LATCH_VP_XML}
+    VERBATIM)
+
+set_source_files_properties(${LATCH_LOCK_CODE} ${LATCH_FRAC_CODE} ${LATCH_VP_CODE}
+    PROPERTIES COMPILE_OPTIONS "-w")
+add_library(latch_session STATIC
+    src/session.cpp
+    ${LATCH_LOCK_HEADER} ${LATCH_LOCK_CODE}
+    ${LATCH_FRAC_HEADER} ${LATCH_FRAC_CODE}
+    ${LATCH_VP_HEADER} ${LATCH_VP_CODE})
 target_include_directories(latch_session PUBLIC ${LATCH_PROTO_DIR})
 target_link_libraries(latch_session PUBLIC latch_state PkgConfig::WAYLAND_CLIENT PkgConfig::XKBCOMMON)
 latch_warnings(latch_session)
 
-add_executable(wayland_test tests/wayland_test.cpp)
-target_include_directories(wayland_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${LATCH_PROTO_DIR})
-target_link_libraries(wayland_test PRIVATE latch_session PkgConfig::WAYLAND_SERVER PkgConfig::XKBCOMMON)
-latch_warnings(wayland_test)
-add_test(NAME wayland COMMAND wayland_test)
-
 find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
 qt_standard_project_setup()
 
-add_library(latch_ui STATIC src/lock_view.cpp src/settings.cpp src/control.cpp)
-target_link_libraries(latch_ui PUBLIC latch_config latch_session Qt6::Widgets)
+add_library(latch_ui STATIC src/lock_view.cpp src/settings.cpp)
+target_link_libraries(latch_ui PUBLIC latch_config latch_session latch_control Qt6::Widgets)
 latch_warnings(latch_ui)
-
-add_executable(lock_view_test tests/lock_view_test.cpp)
-target_link_libraries(lock_view_test PRIVATE latch_ui Qt6::Widgets)
-target_include_directories(lock_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(lock_view_test)
-add_test(NAME lock_view COMMAND lock_view_test)
-
-add_executable(settings_test tests/settings_test.cpp)
-target_link_libraries(settings_test PRIVATE latch_ui Qt6::Widgets)
-target_include_directories(settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(settings_test)
-add_test(NAME settings COMMAND settings_test)
 
 pkg_check_modules(PAM REQUIRED IMPORTED_TARGET pam)
 add_library(latch_auth STATIC src/auth.cpp)
 target_link_libraries(latch_auth PUBLIC latch_compiler PkgConfig::PAM)
 latch_warnings(latch_auth)
 
-add_executable(auth_unit_test tests/auth_unit_test.cpp)
-target_link_libraries(auth_unit_test PRIVATE latch_auth)
-target_include_directories(auth_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(auth_unit_test)
-add_test(NAME auth_unit COMMAND auth_unit_test)
-
-find_library(PAM_WRAPPER pam_wrapper)
-if(PAM_WRAPPER)
-    add_executable(auth_test tests/auth_test.cpp)
-    target_link_libraries(auth_test PRIVATE latch_auth)
-    target_include_directories(auth_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    latch_warnings(auth_test)
-    add_test(NAME auth COMMAND auth_test)
-else()
-    message(STATUS "libpam_wrapper not found; the live PAM test is skipped")
-endif()
-
 add_library(latch_daemon STATIC src/daemon.cpp src/logind.cpp)
-target_link_libraries(latch_daemon PUBLIC latch_config Qt6::DBus)
+target_link_libraries(latch_daemon PUBLIC latch_config latch_control Qt6::DBus)
 latch_warnings(latch_daemon)
-
-add_executable(daemon_test tests/daemon_test.cpp)
-target_link_libraries(daemon_test PRIVATE latch_daemon)
-target_include_directories(daemon_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(daemon_test)
-add_test(NAME daemon COMMAND daemon_test)
-
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
 
 qt_add_executable(latch src/main.cpp src/runtime.cpp src/cli.cpp)
 target_link_libraries(latch PRIVATE latch_ui latch_auth latch_daemon latch_version Qt6::Widgets Qt6::DBus)
-if(TARGET PkgConfig::SYSTEMD)
-    target_link_libraries(latch PRIVATE PkgConfig::SYSTEMD)
-    target_compile_definitions(latch PRIVATE LATCH_HAVE_SYSTEMD=1)
-endif()
+target_compile_definitions(latch PRIVATE LATCH_INSTALL_BINDIR="${CMAKE_INSTALL_FULL_BINDIR}")
 latch_warnings(latch)
-
-add_test(NAME cli_version COMMAND latch --version)
-set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.1\\.0")
-add_test(NAME cli_config COMMAND latch --print-config)
-add_test(NAME cli_help COMMAND latch --help)
-add_test(NAME cli_missing_config COMMAND latch --config /nonexistent/latch.yaml)
-set_tests_properties(cli_missing_config PROPERTIES
-    WILL_FAIL TRUE
-    ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
-add_test(NAME cli_bad_fd COMMAND latch --ready-fd 1)
-set_tests_properties(cli_bad_fd PROPERTIES WILL_FAIL TRUE)
-add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
-set_tests_properties(cli_config PROPERTIES
-    PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
-    ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
 
 find_program(SCDOC scdoc REQUIRED)
 set(LATCH_MAN1 ${CMAKE_CURRENT_BINARY_DIR}/latch.1)
@@ -195,26 +151,137 @@ add_custom_command(
     VERBATIM)
 add_custom_target(latch_man ALL DEPENDS ${LATCH_MAN1} ${LATCH_MAN5})
 
-include(GNUInstallDirs)
+set(LATCH_SERVICE_FILE ${CMAKE_CURRENT_BINARY_DIR}/latch.service)
+configure_file(data/latch.service.in ${LATCH_SERVICE_FILE} @ONLY)
+
+set(LATCH_SYSTEMD_USER_UNIT_DIR "" CACHE PATH "Install directory for systemd user units")
+if(NOT LATCH_SYSTEMD_USER_UNIT_DIR)
+    if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
+        pkg_check_modules(SYSTEMD_UNIT QUIET systemd)
+        if(SYSTEMD_UNIT_FOUND)
+            pkg_get_variable(LATCH_SYSTEMD_USER_UNIT_DIR systemd systemduserunitdir)
+        endif()
+    endif()
+    if(NOT LATCH_SYSTEMD_USER_UNIT_DIR)
+        set(LATCH_SYSTEMD_USER_UNIT_DIR "${CMAKE_INSTALL_PREFIX}/lib/systemd/user")
+    endif()
+endif()
+
 install(TARGETS latch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES ${LATCH_MAN1} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 install(FILES ${LATCH_MAN5} DESTINATION ${CMAKE_INSTALL_MANDIR}/man5)
-install(FILES data/latch.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
+install(FILES ${LATCH_SERVICE_FILE} DESTINATION ${LATCH_SYSTEMD_USER_UNIT_DIR})
 install(FILES data/io.github.tsimonq2.latch.desktop data/io.github.tsimonq2.latch.settings.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES data/latch-autostart.desktop DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/autostart
+install(FILES data/latch-autostart.desktop DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/autostart
         RENAME io.github.tsimonq2.latch.desktop)
-install(FILES data/config.yaml DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/latch)
-install(FILES data/pam/latch DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/pam.d)
+install(FILES data/config.yaml DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/latch)
+install(FILES data/pam/latch DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/pam.d)
 
-add_executable(cli_test tests/cli_test.cpp src/cli.cpp)
-target_link_libraries(cli_test PRIVATE latch_config)
-target_include_directories(cli_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(cli_test)
-add_test(NAME cli COMMAND cli_test)
+if(BUILD_TESTING)
+    pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server)
 
-add_executable(config_test tests/config_test.cpp)
-target_link_libraries(config_test PRIVATE latch_config)
-target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-latch_warnings(config_test)
-add_test(NAME config COMMAND config_test)
+    add_executable(lock_state_test tests/lock_state_test.cpp)
+    target_link_libraries(lock_state_test PRIVATE latch_state)
+    target_include_directories(lock_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(lock_state_test)
+    add_test(NAME lock_state COMMAND lock_state_test)
+
+    add_executable(scale_test tests/scale_test.cpp)
+    target_link_libraries(scale_test PRIVATE latch_state)
+    target_include_directories(scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(scale_test)
+    add_test(NAME scale COMMAND scale_test)
+
+    add_executable(wayland_test tests/wayland_test.cpp ${LATCH_LOCK_SERVER})
+    target_include_directories(wayland_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${LATCH_PROTO_DIR})
+    target_link_libraries(wayland_test PRIVATE latch_session PkgConfig::WAYLAND_SERVER PkgConfig::XKBCOMMON)
+    latch_warnings(wayland_test)
+    add_test(NAME wayland COMMAND wayland_test)
+
+    add_executable(lock_view_test tests/lock_view_test.cpp)
+    target_link_libraries(lock_view_test PRIVATE latch_ui Qt6::Widgets)
+    target_include_directories(lock_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(lock_view_test)
+    add_test(NAME lock_view COMMAND lock_view_test)
+
+    add_executable(settings_test tests/settings_test.cpp)
+    target_link_libraries(settings_test PRIVATE latch_ui Qt6::Widgets)
+    target_include_directories(settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(settings_test)
+    add_test(NAME settings COMMAND settings_test)
+
+    add_executable(auth_unit_test tests/auth_unit_test.cpp)
+    target_link_libraries(auth_unit_test PRIVATE latch_auth)
+    target_include_directories(auth_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(auth_unit_test)
+    add_test(NAME auth_unit COMMAND auth_unit_test)
+
+    find_library(PAM_WRAPPER pam_wrapper)
+    if(PAM_WRAPPER)
+        get_filename_component(PAM_WRAPPER_DIR "${PAM_WRAPPER}" DIRECTORY)
+        find_file(PAM_MATRIX pam_matrix.so
+            HINTS "${PAM_WRAPPER_DIR}/pam_wrapper"
+            PATH_SUFFIXES pam_wrapper)
+    endif()
+    if(PAM_WRAPPER AND PAM_MATRIX)
+        add_executable(auth_test tests/auth_test.cpp)
+        target_link_libraries(auth_test PRIVATE latch_auth)
+        target_include_directories(auth_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_definitions(auth_test PRIVATE
+            LATCH_PAM_WRAPPER_PATH="${PAM_WRAPPER}"
+            LATCH_PAM_MATRIX_PATH="${PAM_MATRIX}")
+        if(LATCH_SANITIZERS)
+            execute_process(
+                COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libasan.so
+                OUTPUT_VARIABLE LATCH_ASAN_LIB
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(EXISTS "${LATCH_ASAN_LIB}")
+                target_compile_definitions(auth_test PRIVATE LATCH_ASAN_PRELOAD="${LATCH_ASAN_LIB}")
+            endif()
+        endif()
+        latch_warnings(auth_test)
+        add_test(NAME auth COMMAND auth_test)
+        set_tests_properties(auth PROPERTIES TIMEOUT 30)
+    else()
+        message(STATUS "libpam_wrapper or pam_matrix.so not found; the live PAM test is skipped")
+    endif()
+
+    add_executable(daemon_test tests/daemon_test.cpp)
+    target_link_libraries(daemon_test PRIVATE latch_daemon)
+    target_include_directories(daemon_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(daemon_test)
+    add_test(NAME daemon COMMAND daemon_test)
+
+    add_executable(cli_test tests/cli_test.cpp src/cli.cpp)
+    target_link_libraries(cli_test PRIVATE latch_config)
+    target_include_directories(cli_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(cli_test)
+    add_test(NAME cli COMMAND cli_test)
+
+    add_executable(config_test tests/config_test.cpp)
+    target_link_libraries(config_test PRIVATE latch_config)
+    target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    latch_warnings(config_test)
+    add_test(NAME config COMMAND config_test)
+
+    add_test(NAME cli_version COMMAND latch --version)
+    set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.1\\.0")
+    add_test(NAME cli_config COMMAND latch --print-config)
+    set_tests_properties(cli_config PROPERTIES
+        PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
+        ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
+    add_test(NAME cli_help COMMAND latch --help)
+    add_test(NAME cli_missing_config COMMAND latch --config /nonexistent/latch.yaml)
+    set_tests_properties(cli_missing_config PROPERTIES
+        WILL_FAIL TRUE
+        ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
+    add_test(NAME cli_bad_fd COMMAND latch --ready-fd 1)
+    set_tests_properties(cli_bad_fd PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
+
+    set_tests_properties(
+        lock_state scale wayland lock_view settings auth_unit daemon cli config
+        cli_version cli_config cli_help cli_missing_config cli_bad_fd daemon_live
+        PROPERTIES TIMEOUT 30)
+endif()

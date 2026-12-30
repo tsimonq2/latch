@@ -32,10 +32,10 @@ window writes only the keys that differ.
 	Start the locker again if it is gone after resume. Default _true_.
 
 *logind.honor_unlock_signal*
-	Treat logind's Unlock signal as permission to drop the daemon's lock
-	record without a password. Default _false_. The signal is emitted by
-	systemd-logind, which a caller such as *loginctl unlock-session* can
-	ask for.
+	Treat logind's Unlock signal as permission to unlock the active
+	session lock without a password. Default _false_. The signal is
+	emitted by systemd-logind, which a caller such as *loginctl
+	unlock-session* can ask for.
 
 *logind.emit_unlock_signal*
 	After a password succeeds, call logind's *Unlock* method. Default
@@ -43,7 +43,7 @@ window writes only the keys that differ.
 
 *auth.fail_delay_ms*
 	Milliseconds to wait after a rejected password before another try
-	is accepted. Default _0_.
+	is accepted (0 to 10000). Default _0_.
 
 *idle.timeout_sec*, *dbus.claim_screensaver*, *ui.reveal*, *ui.intro*,
 *ui.cursor_hide_ms*
@@ -51,6 +51,24 @@ window writes only the keys that differ.
 
 *ui.form*
 	*focused* or *all*. Default _focused_.
+
+*ui.prompt*
+	Placeholder text shown inside the password field. Default _Password_.
+
+*ui.fail_text*
+	Text shown after a wrong password when PAM gives no more specific
+	message. Default _Try again_.
+
+*ui.other_output_text*
+	Text shown on unfocused outputs when *ui.form* is _focused_. Default
+	_Unlock on the keyboard screen_.
+
+*ui.font*
+	Font family name, or empty for the system default font.
+
+*ui.image*
+	Path to a background image, scaled to cover the output while
+	preserving aspect ratio. Default empty.
 
 *ui.background*, *ui.foreground*, *ui.accent*, *ui.error*
 	Colors as _#rrggbb_.
