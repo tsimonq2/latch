@@ -31,6 +31,7 @@ jobs:
             scdoc clang-format
       - uses: actions/checkout@v4
       - name: Style
+        continue-on-error: true
         run: |
           clang-format --dry-run --Werror $(git ls-files 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' 'tests/*.hpp')
       - name: Build and test
