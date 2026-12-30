@@ -103,6 +103,27 @@ int main(int, char**)
     run_case("ready", "OK\n", true);
     run_case("exit", "ERR lock failed\n", false);
     run_case("hang", "ERR lock timed out\n", false);
+
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "crash", 1);
+    const auto count_file = dir / "spawns";
+    setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+    const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(daemon > 0);
+    CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "OK\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::string status;
+    CHECK(latch::ask_daemon("status", status));
+    CHECK(status.rfind("OK locked", 0) == 0);
+    CHECK(std::filesystem::exists(count_file));
+    stop_daemon(daemon);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

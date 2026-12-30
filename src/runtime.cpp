@@ -178,13 +178,7 @@ private:
         int status = 0;
         const pid_t got = waitpid(child_pid_, &status, WNOHANG);
         if (got == child_pid_) {
-            const bool was_covered = daemon_.covered();
-            child_pid_ = -1;
-            pidfd_.reset();
-            daemon_.on_child_exited();
-            if (!was_covered) {
-                finish_lock_clients("ERR lock failed\n");
-            }
+            note_child_status(status);
             return false;
         }
         return kill(child_pid_, 0) == 0;
@@ -308,11 +302,24 @@ private:
         if (got == 0) {
             return;
         }
+        note_child_status(status);
+    }
+
+    void note_child_status(int status)
+    {
         const bool was_covered = daemon_.covered();
+        const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         child_pid_ = -1;
         pidfd_.reset();
         ready_timer_.stop();
-        daemon_.on_child_exited();
+        if (unlocked) {
+            daemon_.on_child_exited();
+            return;
+        }
+        if (daemon_.on_child_crashed()) {
+            daemon_.on_lock_request();
+            return;
+        }
         if (!was_covered) {
             finish_lock_clients("ERR lock failed\n");
         }
@@ -411,10 +418,10 @@ private:
             if (child_pid_ > 0) {
                 int status = 0;
                 waitpid(child_pid_, &status, 0);
-                child_pid_ = -1;
-                pidfd_.reset();
-                daemon_.on_child_exited();
-                finish_lock_clients("ERR lock failed\n");
+                note_child_status(status);
+                if (!daemon_.covered()) {
+                    finish_lock_clients("ERR lock failed\n");
+                }
             }
         });
     }

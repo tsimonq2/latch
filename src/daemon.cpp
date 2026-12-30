@@ -1,5 +1,6 @@
 #include "daemon.hpp"
 
+#include <iostream>
 #include <utility>
 
 namespace latch {
@@ -84,15 +85,13 @@ void SessionDaemon::drop()
 
 void SessionDaemon::spawn_if_needed()
 {
-    if (locked_ && saw_ready_) {
-        return;
-    }
-    if (locked_ && !saw_ready_) {
+    if (saw_ready_ || awaiting_ready_) {
         return;
     }
     ++spawns_;
     locked_ = true;
     saw_ready_ = false;
+    awaiting_ready_ = true;
     locked_since_ = clock_();
     if (spawn_) {
         spawn_();
@@ -116,6 +115,7 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
         }
         locked_ = false;
         saw_ready_ = false;
+        awaiting_ready_ = false;
         release_pending_ = true;
         spawn_if_needed();
         return;
@@ -127,6 +127,7 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
     if (!child_alive) {
         locked_ = false;
         saw_ready_ = false;
+        awaiting_ready_ = false;
         if (relock && config_.logind.relock_on_resume) {
             spawn_if_needed();
         }
@@ -146,6 +147,7 @@ void SessionDaemon::on_prepare_shutdown(bool shutting_down, bool child_alive)
 void SessionDaemon::on_child_ready()
 {
     saw_ready_ = true;
+    awaiting_ready_ = false;
     locked_ = true;
     locked_since_ = clock_();
     login_.set_locked(true);
@@ -160,9 +162,34 @@ void SessionDaemon::on_child_exited()
     const bool was_locked = locked_ || saw_ready_;
     locked_ = false;
     saw_ready_ = false;
+    awaiting_ready_ = false;
+    crash_respawns_.clear();
+    respawn_capped_ = false;
     if (was_locked) {
         login_.set_locked(false);
     }
+}
+
+bool SessionDaemon::on_child_crashed()
+{
+    if (!locked_ && !saw_ready_) {
+        return false;
+    }
+    locked_ = true;
+    saw_ready_ = false;
+    awaiting_ready_ = false;
+    const auto now = clock_();
+    const auto window = std::chrono::seconds(10);
+    std::erase_if(crash_respawns_, [&](const auto& when) { return now - when > window; });
+    if (crash_respawns_.size() >= 5) {
+        if (!respawn_capped_) {
+            std::cerr << "latch: locker crashed too often; not respawning\n";
+            respawn_capped_ = true;
+        }
+        return false;
+    }
+    crash_respawns_.push_back(now);
+    return true;
 }
 
 void SessionDaemon::on_ready_timeout()
@@ -183,6 +210,7 @@ void SessionDaemon::on_unlock_signal()
     if (config_.logind.honor_unlock_signal) {
         locked_ = false;
         saw_ready_ = false;
+        awaiting_ready_ = false;
         login_.set_locked(false);
     }
 }

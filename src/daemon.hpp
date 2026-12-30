@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace latch {
 
@@ -34,6 +35,9 @@ public:
     void on_prepare_shutdown(bool shutting_down, bool child_alive);
     void on_child_ready();
     void on_child_exited();
+    // Crash while the session is still locked. Returns true when a replacement
+    // locker should be spawned. Never marks the session unlocked.
+    bool on_child_crashed();
     void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();
@@ -66,6 +70,9 @@ private:
     std::chrono::steady_clock::time_point locked_since_{};
     int spawns_ = 0;
     bool saw_ready_ = false;
+    bool awaiting_ready_ = false;
+    std::vector<std::chrono::steady_clock::time_point> crash_respawns_;
+    bool respawn_capped_ = false;
 };
 
 // One control line in, one line out. The line includes its trailing newline

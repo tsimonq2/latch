@@ -100,6 +100,38 @@ void test_control_lines()
     CHECK(latch::control_reply(daemon, "reload") == "ERR reload unavailable\n");
 }
 
+void test_crash_respawns_and_stays_locked()
+{
+    FakeLogin1 login;
+    int spawned = 0;
+    latch::Config config;
+    auto now = std::chrono::steady_clock::time_point{};
+    latch::SessionDaemon daemon(config, login, [&] { ++spawned; }, [&] { return now; });
+    daemon.on_lock_request();
+    daemon.on_child_ready();
+    CHECK(daemon.locked());
+    CHECK(daemon.covered());
+    CHECK(login.hint);
+    CHECK(daemon.on_child_crashed());
+    CHECK(daemon.locked());
+    CHECK(!daemon.covered());
+    CHECK(login.hint);
+    daemon.on_lock_request();
+    CHECK(spawned == 2);
+
+    for (int i = 0; i < 4; ++i) {
+        CHECK(daemon.on_child_crashed());
+        now += std::chrono::seconds(1);
+    }
+    CHECK(!daemon.on_child_crashed());
+    CHECK(daemon.locked());
+    CHECK(login.hint);
+
+    now += std::chrono::seconds(11);
+    CHECK(daemon.on_child_crashed());
+    CHECK(daemon.locked());
+}
+
 void test_child_exit_unlocks()
 {
     FakeLogin1 login;
@@ -116,6 +148,7 @@ void test_child_exit_unlocks()
     CHECK(latch::control_reply(daemon, "status\n") == "OK locked 9\n");
     daemon.on_child_exited();
     CHECK(!daemon.locked());
+    CHECK(!daemon.covered());
     CHECK(!login.hint);
     daemon.on_lock_request();
     CHECK(spawned == 2);
@@ -138,6 +171,7 @@ int main()
     test_resume_respawns();
     test_unlock_signal_is_ignored();
     test_control_lines();
+    test_crash_respawns_and_stays_locked();
     test_child_exit_unlocks();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
