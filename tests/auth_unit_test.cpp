@@ -131,6 +131,12 @@ int main()
     script.info_msg = nullptr;
     script.auth_rc = PAM_SUCCESS;
 
+    script.acct_rc = PAM_NEW_AUTHTOK_REQD;
+    const auto password_expired = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(password_expired.ok);
+    CHECK(password_expired.message == "password expired, change it after unlocking");
+    CHECK(script.end_status == PAM_SUCCESS);
+
     script.acct_rc = PAM_ACCT_EXPIRED;
     const auto expired = latch::authenticate_with(calls(), "latch", "secret", true);
     CHECK(!expired.ok);

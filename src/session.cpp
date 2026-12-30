@@ -431,6 +431,11 @@ void begin_auth(Client& client)
             repaint(client);
             return;
         }
+        if (!reply.message.empty()) {
+            client.failed = true;
+            client.fail_message = reply.message;
+            repaint(client);
+        }
         unlock_now(client);
         return;
     }
@@ -482,6 +487,11 @@ void finish_auth(Client& client)
         client.fail_message = client.auth_message;
         repaint(client);
         return;
+    }
+    if (!client.auth_message.empty()) {
+        client.failed = true;
+        client.fail_message = client.auth_message;
+        repaint(client);
     }
     unlock_now(client);
 }

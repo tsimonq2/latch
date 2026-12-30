@@ -167,9 +167,12 @@ AuthResult authenticate_with(const PamCalls& calls,
     if (authenticated == PAM_SUCCESS) {
         account = calls.acct(handle, 0);
     }
-    if (authenticated == PAM_SUCCESS && account == PAM_SUCCESS) {
+    if (authenticated == PAM_SUCCESS && (account == PAM_SUCCESS || account == PAM_NEW_AUTHTOK_REQD)) {
         calls.setcred(handle, PAM_REINITIALIZE_CRED);
         result.ok = true;
+        if (account == PAM_NEW_AUTHTOK_REQD) {
+            result.message = "password expired, change it after unlocking";
+        }
     } else {
         const int err = authenticated != PAM_SUCCESS ? authenticated : account;
         if (!conversation.error_msg.empty()) {
