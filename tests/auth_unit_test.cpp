@@ -17,6 +17,7 @@ struct Script {
     int setcred_flags = -1;
     int end_status = -999;
     int prompt = PAM_PROMPT_ECHO_OFF;
+    const char* error_msg = nullptr;
     bool saw_password = false;
 };
 
@@ -37,10 +38,12 @@ int pam_start(const char*, const char*, const pam_conv* conv, pam_handle_t** han
         return script.start_rc;
     }
     *handle = reinterpret_cast<pam_handle_t*>(1);
-    pam_message message{script.prompt, "Password:"};
-    const pam_message* messages = &message;
+    pam_message msg_prompt{script.prompt, "Password:"};
+    pam_message msg_error{PAM_ERROR_MSG, script.error_msg != nullptr ? script.error_msg : ""};
+    const pam_message* messages[2] = {&msg_prompt, &msg_error};
+    const int count = script.error_msg != nullptr ? 2 : 1;
     pam_response* responses = nullptr;
-    const int conversed = conv->conv(1, &messages, &responses, conv->appdata_ptr);
+    const int conversed = conv->conv(count, messages, &responses, conv->appdata_ptr);
     if (conversed != PAM_SUCCESS) {
         return conversed;
     }
@@ -104,12 +107,26 @@ int main()
     script.auth_rc = PAM_AUTH_ERR;
     const auto wrong = latch::authenticate_with(calls(), "latch", "secret", true);
     CHECK(!wrong.ok);
+    CHECK(!wrong.has_detail);
     CHECK(script.end_status == PAM_AUTH_ERR);
+
+    script.error_msg = "Account locked due to 3 failed logins";
+    const auto locked_out = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!locked_out.ok);
+    CHECK(locked_out.has_detail);
+    CHECK(locked_out.message == "Account locked due to 3 failed logins");
+    script.error_msg = nullptr;
     script.auth_rc = PAM_SUCCESS;
+
+    script.acct_rc = PAM_NEW_AUTHTOK_REQD;
+    const auto password_expired = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(password_expired.ok);
+    CHECK(script.end_status == PAM_SUCCESS);
 
     script.acct_rc = PAM_ACCT_EXPIRED;
     const auto expired = latch::authenticate_with(calls(), "latch", "secret", true);
     CHECK(!expired.ok);
+    CHECK(expired.has_detail);
     CHECK(script.end_status == PAM_ACCT_EXPIRED);
 
     if (latch_failures != 0) {

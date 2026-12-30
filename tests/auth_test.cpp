@@ -12,40 +12,67 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+
 std::string current_user()
 {
     const passwd* entry = getpwuid(geteuid());
     return entry && entry->pw_name ? entry->pw_name : "root";
 }
 
+fs::path make_unique_root()
+{
+    std::string pattern = (fs::temp_directory_path() / "latch-auth-test-XXXXXX").string();
+    char* created = mkdtemp(pattern.data());
+    if (created == nullptr) {
+        return {};
+    }
+    return fs::path(created);
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
     (void)argc;
-    const auto root = fs::temp_directory_path() / "latch-auth-test";
-    fs::remove_all(root);
-    fs::create_directories(root);
-    const auto passdb = root / "passdb";
-    const auto services = root / "services";
-    fs::create_directories(services);
-    {
-        std::ofstream out(passdb);
-        out << current_user() << ":secret:latch\n";
-    }
-    {
-        std::ofstream out(services / "latch");
-        out << "auth required /usr/lib/x86_64-linux-gnu/pam_wrapper/pam_matrix.so\n";
-        out << "account required /usr/lib/x86_64-linux-gnu/pam_wrapper/pam_matrix.so\n";
-    }
     if (!getenv("LATCH_PAM_REEXEC")) {
+        const fs::path root = make_unique_root();
+        if (root.empty()) {
+            std::cerr << "could not create temporary directory\n";
+            return 1;
+        }
+        const auto passdb = root / "passdb";
+        const auto services = root / "services";
+        fs::create_directories(services);
+        {
+            std::ofstream out(passdb);
+            out << current_user() << ":secret:latch\n";
+        }
+        {
+            std::ofstream out(services / "latch");
+            out << "auth required " << LATCH_PAM_MATRIX_PATH << "\n";
+            out << "account required " << LATCH_PAM_MATRIX_PATH << "\n";
+        }
         setenv("LATCH_PAM_REEXEC", "1", 1);
+        setenv("LATCH_PAM_TEST_ROOT", root.c_str(), 1);
         setenv("PAM_WRAPPER", "1", 1);
         setenv("PAM_WRAPPER_SERVICE_DIR", services.c_str(), 1);
         setenv("PAM_MATRIX_PASSWD", passdb.c_str(), 1);
-        setenv("LD_PRELOAD", "/usr/lib/x86_64-linux-gnu/libpam_wrapper.so", 1);
+#ifdef LATCH_ASAN_PRELOAD
+        const std::string preload = std::string(LATCH_ASAN_PRELOAD) + ":" + LATCH_PAM_WRAPPER_PATH;
+        setenv("LD_PRELOAD", preload.c_str(), 1);
+#else
+        setenv("LD_PRELOAD", LATCH_PAM_WRAPPER_PATH, 1);
+#endif
         execv("/proc/self/exe", argv);
         std::cerr << "could not re-exec under pam_wrapper\n";
+        fs::remove_all(root);
         return 1;
     }
+
+    const char* root_env = getenv("LATCH_PAM_TEST_ROOT");
+    const fs::path root = root_env ? fs::path(root_env) : fs::path{};
+
     const auto empty = latch::authenticate_user("latch", "", true);
     CHECK(!empty.ok);
     CHECK(empty.message == "empty password");
@@ -58,7 +85,10 @@ int main(int argc, char** argv)
         std::cerr << "service dir: " << getenv("PAM_WRAPPER_SERVICE_DIR") << "\n";
     }
     CHECK(right.ok);
-    fs::remove_all(root);
+    if (!root.empty()) {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;
