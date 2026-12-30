@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-devel
+            image: ubuntu:devel
+          - name: debian-unstable
+            image: debian:unstable
+          - name: debian-testing
+            image: debian:testing
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install packages
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git cmake g++-16 gcc-16 pkg-config \
+            qt6-base-dev libyaml-cpp-dev libpam0g-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev \
+            scdoc clang-format
+      - uses: actions/checkout@v4
+      - name: Style
+        run: |
+          clang-format --dry-run --Werror $(git ls-files 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' 'tests/*.hpp')
+      - name: Build and test
+        env:
+          CC: gcc-16
+          CXX: g++-16
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLATCH_WARNINGS_AS_ERRORS=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+          test "$(./build/latch --version)" = "0.0.1" || ./build/latch --version
