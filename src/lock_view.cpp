@@ -6,24 +6,97 @@
 #include <QDateTime>
 #include <QEvent>
 #include <QFontDatabase>
+#include <QFontMetrics>
 #include <QGraphicsOpacityEffect>
+#include <QImageReader>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
 #include <QResizeEvent>
 
 #include <algorithm>
-#include <cstring>
+#include <cstdint>
 #include <ctime>
 #include <limits>
+#include <memory>
 
 namespace latch {
 namespace {
 
-QString strftime_now(const std::string& format, const QDateTime& now)
+constexpr int kMaxImageDim = 16384;
+constexpr std::int64_t kMaxImagePixels = 64LL * 1024 * 1024;
+constexpr int kMaxImageAllocMb = 128;
+
+QColor parse_or(const std::string& text, const char* fallback)
+{
+    const auto color = parse_color(text);
+    if (!color) {
+        return QColor(fallback);
+    }
+    return QColor(color->r, color->g, color->b);
+}
+
+QImage load_cover_image(const std::string& path, const QSize& target_pixels)
+{
+    if (path.empty() || !target_pixels.isValid() || target_pixels.isEmpty()) {
+        return {};
+    }
+    QImageReader::setAllocationLimit(kMaxImageAllocMb);
+    QImageReader reader(QString::fromStdString(path));
+    reader.setAutoTransform(true);
+    const QSize source = reader.size();
+    if (source.isValid()) {
+        if (source.width() <= 0 || source.height() <= 0 || source.width() > kMaxImageDim ||
+            source.height() > kMaxImageDim ||
+            static_cast<std::int64_t>(source.width()) * static_cast<std::int64_t>(source.height()) > kMaxImagePixels) {
+            return {};
+        }
+        const QSize scaled = source.scaled(target_pixels, Qt::KeepAspectRatioByExpanding);
+        if (scaled.width() < source.width() && scaled.height() < source.height()) {
+            reader.setScaledSize(scaled);
+        }
+    }
+    QImage picture = reader.read();
+    if (picture.isNull()) {
+        return {};
+    }
+    QImage covered = picture.scaled(target_pixels, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+    const int x = std::max(0, (covered.width() - target_pixels.width()) / 2);
+    const int y = std::max(0, (covered.height() - target_pixels.height()) / 2);
+    return covered.copy(x, y, std::min(target_pixels.width(), covered.width()),
+                        std::min(target_pixels.height(), covered.height()));
+}
+
+class FrameCache : public QObject {
+public:
+    explicit FrameCache(QObject* parent)
+        : QObject(parent)
+        , view(std::make_unique<LockView>())
+    {
+        view->setAttribute(Qt::WA_DontShowOnScreen);
+    }
+
+    std::unique_ptr<LockView> view;
+};
+
+LockView& cached_lock_view()
+{
+    auto* app = QCoreApplication::instance();
+    constexpr char kProp[] = "_latch_frame_cache";
+    if (auto* existing = app->findChild<QObject*>(QString::fromLatin1(kProp), Qt::FindDirectChildrenOnly)) {
+        return *static_cast<FrameCache*>(existing)->view;
+    }
+    auto* cache = new FrameCache(app);
+    cache->setObjectName(QString::fromLatin1(kProp));
+    return *cache->view;
+}
+
+} // namespace
+
+QString format_time_pattern(const std::string& format, const QDateTime& when)
 {
     std::tm broken{};
-    const std::time_t seconds = static_cast<std::time_t>(now.toSecsSinceEpoch());
+    const std::time_t seconds = static_cast<std::time_t>(when.toSecsSinceEpoch());
     localtime_r(&seconds, &broken);
     char buffer[160] = {};
 #pragma GCC diagnostic push
@@ -36,17 +109,6 @@ QString strftime_now(const std::string& format, const QDateTime& now)
     return QString::fromLocal8Bit(buffer);
 }
 
-QColor parse_or(const std::string& text, const char* fallback)
-{
-    const auto color = parse_color(text);
-    if (!color) {
-        return QColor(fallback);
-    }
-    return QColor(color->r, color->g, color->b);
-}
-
-} // namespace
-
 LockView::LockView(QWidget* parent)
     : QWidget(parent)
 {
@@ -58,29 +120,31 @@ LockView::LockView(QWidget* parent)
     fail_ = new QLabel(column_);
     caps_ = new QLabel(this);
     clock_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
-    date_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    date_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
     other_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     other_->setWordWrap(true);
     fail_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    fail_->setWordWrap(true);
+    caps_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
     field_->setEchoMode(QLineEdit::Password);
     field_->setAccessibleName(QStringLiteral("Password"));
     field_->setClearButtonEnabled(false);
     field_->setFrame(false);
-    auto* effect = new QGraphicsOpacityEffect(column_);
-    effect->setOpacity(1);
-    column_->setGraphicsEffect(effect);
     apply(Config{}, true);
 }
 
 void LockView::apply(const Config& config, bool show_field)
 {
+    if (config.ui.image != config_.ui.image) {
+        cached_image_valid_ = false;
+    }
     config_ = config;
     show_field_ = show_field;
     const QDateTime now = QDateTime::currentDateTime();
-    set_clock(strftime_now(config.ui.clock_format, now), strftime_now(config.ui.date_format, now));
-    field_->setPlaceholderText(QString::fromStdString(config.ui.prompt));
+    set_clock(format_time_pattern(config.ui.clock_format, now), format_time_pattern(config.ui.date_format, now));
+    field_->setPlaceholderText(checking_ ? QStringLiteral("Checking…") : QString::fromStdString(config.ui.prompt));
     other_->setText(QString::fromStdString(config.ui.other_output_text));
-    fail_->setText(failed_ ? QString::fromStdString(config.ui.fail_text) : QString());
+    update_fail_label();
     field_->setVisible(show_field_);
     other_->setVisible(!show_field_);
     restyle();
@@ -106,11 +170,33 @@ void LockView::set_typed(int count)
     }
 }
 
+void LockView::update_fail_label()
+{
+    if (!failed_) {
+        fail_->setText(QString());
+        return;
+    }
+    if (!fail_message_.isEmpty()) {
+        fail_->setText(fail_message_);
+    } else {
+        fail_->setText(QString::fromStdString(config_.ui.fail_text));
+    }
+}
+
 void LockView::set_failed(bool failed)
 {
     failed_ = failed;
-    fail_->setText(failed ? QString::fromStdString(config_.ui.fail_text) : QString());
+    if (!failed_) {
+        fail_message_.clear();
+    }
+    update_fail_label();
     restyle();
+}
+
+void LockView::set_fail_message(const QString& message)
+{
+    fail_message_ = message;
+    update_fail_label();
 }
 
 void LockView::set_checking(bool checking)
@@ -134,10 +220,20 @@ void LockView::set_focused(bool focused)
 
 void LockView::set_column_opacity(qreal opacity)
 {
-    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
-    if (effect) {
-        effect->setOpacity(opacity);
+    // Avoid attaching QGraphicsOpacityEffect at full opacity: QWidget::render()
+    // into an offscreen QImage double-applies the child offset with an effect.
+    if (opacity >= 0.999) {
+        if (column_->graphicsEffect() != nullptr) {
+            column_->setGraphicsEffect(nullptr);
+        }
+        return;
     }
+    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
+    if (effect == nullptr) {
+        effect = new QGraphicsOpacityEffect(column_);
+        column_->setGraphicsEffect(effect);
+    }
+    effect->setOpacity(std::clamp(opacity, 0.0, 1.0));
 }
 
 QLineEdit* LockView::password_field() const
@@ -161,6 +257,17 @@ void LockView::resizeEvent(QResizeEvent* event)
     relayout();
 }
 
+const QImage& LockView::background_image(const QSize& target_pixels)
+{
+    if (!cached_image_valid_ || cached_image_path_ != config_.ui.image || cached_image_size_ != target_pixels) {
+        cached_image_path_ = config_.ui.image;
+        cached_image_size_ = target_pixels;
+        cached_image_ = load_cover_image(config_.ui.image, target_pixels);
+        cached_image_valid_ = true;
+    }
+    return cached_image_;
+}
+
 void LockView::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
@@ -168,7 +275,10 @@ void LockView::paintEvent(QPaintEvent*)
     if (config_.ui.image.empty()) {
         return;
     }
-    QImage picture(QString::fromStdString(config_.ui.image));
+    const qreal dpr = painter.device() != nullptr ? painter.device()->devicePixelRatioF() : devicePixelRatioF();
+    const QSize target_pixels(std::max(1, static_cast<int>(width() * dpr + 0.5)),
+                              std::max(1, static_cast<int>(height() * dpr + 0.5)));
+    const QImage& picture = background_image(target_pixels);
     if (picture.isNull()) {
         return;
     }
@@ -196,26 +306,28 @@ void LockView::apply_fonts()
 
 void LockView::relayout()
 {
+    apply_fonts();
     const int width = this->width();
     const int height = this->height();
     const int column_width = std::min(420, std::max(120, width - 48));
     const int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
-    constexpr int date_px = 16;
+    const int clock_h = std::max(clock_px, clock_->fontMetrics().height() + 4);
+    const int date_h = std::max(24, date_->fontMetrics().height() + 4);
     constexpr int field_h = 44;
-    constexpr int fail_h = 20;
-    const int column_height = clock_px + 8 + date_px + 36 + field_h + 8 + fail_h;
+    const int fail_h = std::max(24, fail_->fontMetrics().height() * 2 + 4);
+    const int caps_h = std::max(20, caps_->fontMetrics().height() + 4);
+    const int column_height = clock_h + 6 + date_h + 32 + field_h + 8 + fail_h;
     const int x = std::max(0, (width - column_width) / 2);
     int y = static_cast<int>(height * 0.46) - column_height / 2;
     y = std::max(24, y);
     column_->setGeometry(x, y, column_width, column_height);
-    clock_->setGeometry(0, 0, column_width, clock_px);
-    date_->setGeometry(0, clock_px + 8, column_width, date_px);
-    const int field_y = clock_px + 8 + date_px + 36;
+    clock_->setGeometry(0, 0, column_width, clock_h);
+    date_->setGeometry(0, clock_h + 6, column_width, date_h);
+    const int field_y = clock_h + 6 + date_h + 32;
     field_->setGeometry(0, field_y, column_width, field_h);
-    other_->setGeometry(0, field_y, column_width, field_h);
+    other_->setGeometry(0, field_y, column_width, std::max(field_h, date_h * 2));
     fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
-    caps_->setGeometry(x, std::max(0, height - 24 - 18), column_width, 18);
-    apply_fonts();
+    caps_->setGeometry(x, std::max(0, height - 24 - caps_h), column_width, caps_h);
 }
 
 void LockView::restyle()
@@ -281,14 +393,16 @@ void render_lock_frame(const Config& config, const PaintRequest& request, uint8_
     }
     const int logical_width = request.logical_width > 0 ? request.logical_width : width;
     const int logical_height = request.logical_height > 0 ? request.logical_height : height;
-    LockView view;
-    view.setAttribute(Qt::WA_DontShowOnScreen);
-    view.resize(logical_width, logical_height);
+    LockView& view = cached_lock_view();
+    if (view.width() != logical_width || view.height() != logical_height) {
+        view.resize(logical_width, logical_height);
+    }
+    view.set_checking(request.checking);
+    view.set_failed(request.failed);
+    view.set_fail_message(QString::fromStdString(request.fail_message));
+    view.set_focused(request.focused);
     view.apply(config, request.show_field);
     view.set_typed(request.typed);
-    view.set_focused(request.focused);
-    view.set_failed(request.failed);
-    view.set_checking(request.checking);
     view.set_caps_lock(request.caps_lock);
     view.set_column_opacity(1);
     QImage image(pixels, width, height, stride, QImage::Format_RGB32);

@@ -2,6 +2,9 @@
 #include "config.hpp"
 #include "contrast.hpp"
 
+#include <unistd.h>
+
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -12,10 +15,10 @@ namespace {
 
 fs::path make_tree()
 {
-    const auto root = fs::temp_directory_path() / "latch-config-test";
-    fs::remove_all(root);
-    fs::create_directories(root);
-    return root;
+    std::string pattern = (fs::temp_directory_path() / "latch-config-test-XXXXXX").string();
+    char* created = mkdtemp(pattern.data());
+    CHECK(created != nullptr);
+    return created != nullptr ? fs::path(created) : fs::path{};
 }
 
 void write_file(const fs::path& path, std::string_view text)
@@ -127,6 +130,13 @@ void test_outputs_and_sparse(const fs::path& root)
     CHECK(restored.has_value());
     CHECK(restored->config.ui.prompt == "System prompt");
     CHECK(restored->config.ui.fail_text == "Nope");
+
+    // Baseline outputs absent from desired must not emit an empty outputs map.
+    latch::Config without_outputs = loaded->config;
+    without_outputs.ui.outputs.clear();
+    const auto empty_diff = latch::sparse_overrides(without_outputs, loaded->config);
+    CHECK(empty_diff.has_value());
+    CHECK(empty_diff->empty());
 }
 
 void test_errors(const fs::path& root)
@@ -145,6 +155,19 @@ void test_errors(const fs::path& root)
     write_file(file, "ui:\n  prompt: \"x\"\n");
     const auto no_version = latch::load_config(only);
     CHECK(!no_version.has_value());
+
+    write_file(file, "version: 1\nauth:\n  fail_delay_ms: 10001\n");
+    const auto huge_delay = latch::load_config(only);
+    CHECK(!huge_delay.has_value());
+
+    write_file(file, "version: 1\nauth:\n  fail_delay_ms: 10000\n");
+    const auto max_delay = latch::load_config(only);
+    CHECK(max_delay.has_value());
+    CHECK(max_delay->config.auth.fail_delay_ms == 10000);
+
+    write_file(file, "version: 1\nauth:\n  pam_service: \"../evil\"\n");
+    const auto bad_pam = latch::load_config(only);
+    CHECK(!bad_pam.has_value());
 
     std::string huge(256 * 1024 + 1, 'a');
     write_file(file, huge);

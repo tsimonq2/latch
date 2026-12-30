@@ -1,10 +1,12 @@
 #include "config.hpp"
 
+#include "auth.hpp"
 #include "contrast.hpp"
 
 #include <yaml-cpp/yaml.h>
 
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace latch {
@@ -133,7 +135,8 @@ std::expected<void, std::string> take_int(const YAML::Node& map,
                                           const std::string& origin_key,
                                           int& dest,
                                           std::map<std::string, Origin>& origin,
-                                          Origin who)
+                                          Origin who,
+                                          int max_value = std::numeric_limits<int>::max())
 {
     if (!has_key(map, key)) {
         return {};
@@ -144,6 +147,9 @@ std::expected<void, std::string> take_int(const YAML::Node& map,
     }
     if (*value < 0) {
         return std::unexpected(origin_key + " must not be negative");
+    }
+    if (*value > max_value) {
+        return std::unexpected(origin_key + " must be at most " + std::to_string(max_value));
     }
     dest = *value;
     origin[origin_key] = who;
@@ -306,11 +312,15 @@ std::expected<void, std::string> apply_document(Config& config,
             !step) {
             return step;
         }
+        if (has_key(auth, "pam_service") && !valid_pam_service_name(config.auth.pam_service)) {
+            return std::unexpected("auth.pam_service is not a valid PAM service name");
+        }
         if (auto step = take_bool(auth, "reject_empty", "auth.reject_empty", config.auth.reject_empty, origin, who);
             !step) {
             return step;
         }
-        if (auto step = take_int(auth, "fail_delay_ms", "auth.fail_delay_ms", config.auth.fail_delay_ms, origin, who);
+        if (auto step = take_int(auth, "fail_delay_ms", "auth.fail_delay_ms", config.auth.fail_delay_ms, origin, who,
+                                 10000);
             !step) {
             return step;
         }
@@ -500,13 +510,6 @@ void emit_string(YAML::Emitter& out, const char* key, const std::string& value)
     out << YAML::Key << key << YAML::Value << value;
 }
 
-bool same_output(const OutputOverride& left, const OutputOverride& right)
-{
-    return left.image == right.image && left.background == right.background &&
-           left.foreground == right.foreground && left.accent == right.accent && left.error == right.error &&
-           left.form == right.form;
-}
-
 } // namespace
 
 const char* origin_name(Origin origin)
@@ -667,23 +670,17 @@ std::expected<std::string, std::string> sparse_overrides(const Config& desired, 
                         desired.ui.intro != baseline.ui.intro || desired.ui.background != baseline.ui.background ||
                         desired.ui.foreground != baseline.ui.foreground || desired.ui.accent != baseline.ui.accent ||
                         desired.ui.error != baseline.ui.error;
-    std::vector<std::string> output_names;
-    for (const auto& [name, _] : desired.ui.outputs) {
-        output_names.push_back(name);
-    }
-    for (const auto& [name, _] : baseline.ui.outputs) {
-        if (desired.ui.outputs.find(name) == desired.ui.outputs.end()) {
-            output_names.push_back(name);
-        }
-    }
     std::vector<std::string> changed_outputs;
-    for (const auto& name : output_names) {
+    for (const auto& [name, over] : desired.ui.outputs) {
         const OutputOverride empty;
-        const auto desired_it = desired.ui.outputs.find(name);
         const auto base_it = baseline.ui.outputs.find(name);
-        const OutputOverride& left = desired_it == desired.ui.outputs.end() ? empty : desired_it->second;
-        const OutputOverride& right = base_it == baseline.ui.outputs.end() ? empty : base_it->second;
-        if (!same_output(left, right)) {
+        const OutputOverride& base = base_it == baseline.ui.outputs.end() ? empty : base_it->second;
+        const bool any_diff = (over.image && over.image != base.image) ||
+                              (over.background && over.background != base.background) ||
+                              (over.foreground && over.foreground != base.foreground) ||
+                              (over.accent && over.accent != base.accent) ||
+                              (over.error && over.error != base.error) || (over.form && over.form != base.form);
+        if (any_diff) {
             changed_outputs.push_back(name);
         }
     }
