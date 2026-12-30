@@ -84,37 +84,37 @@ void SessionDaemon::drop()
 
 void SessionDaemon::spawn_if_needed()
 {
-    if (locked_ && saw_ready_) {
-        return;
-    }
-    if (locked_ && !saw_ready_) {
+    if (saw_ready_ || starting_) {
         return;
     }
     ++spawns_;
-    locked_ = true;
+    starting_ = true;
     saw_ready_ = false;
-    locked_since_ = clock_();
     if (spawn_) {
         spawn_();
     }
 }
 
-void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bool relock)
+void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bool relock, std::string_view kind)
 {
     if (starting) {
         if (!enabled) {
-            drop();
+            // Only drop if we actually hold an inhibitor covering this event;
+            // e.g. do not drop a shutdown-only inhibitor on PrepareForSleep.
+            if (holding_ && held_what_.find(kind) != std::string::npos) {
+                drop();
+            }
             return;
         }
         if (child_alive && saw_ready_) {
             drop();
             return;
         }
-        if (child_alive && !saw_ready_) {
+        if (child_alive && starting_) {
             release_pending_ = true;
             return;
         }
-        locked_ = false;
+        starting_ = false;
         saw_ready_ = false;
         release_pending_ = true;
         spawn_if_needed();
@@ -125,9 +125,9 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
         acquire();
     }
     if (!child_alive) {
-        locked_ = false;
+        starting_ = false;
         saw_ready_ = false;
-        if (relock && config_.logind.relock_on_resume) {
+        if (compositor_locked_ || (relock && config_.logind.relock_on_resume)) {
             spawn_if_needed();
         }
     }
@@ -135,19 +135,23 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
 
 void SessionDaemon::on_prepare_sleep(bool sleeping, bool child_alive)
 {
-    on_prepare(sleeping, child_alive, config_.logind.inhibit_sleep, true);
+    on_prepare(sleeping, child_alive, config_.logind.inhibit_sleep, true, "sleep");
 }
 
 void SessionDaemon::on_prepare_shutdown(bool shutting_down, bool child_alive)
 {
-    on_prepare(shutting_down, child_alive, config_.logind.inhibit_shutdown, false);
+    on_prepare(shutting_down, child_alive, config_.logind.inhibit_shutdown, false, "shutdown");
 }
 
 void SessionDaemon::on_child_ready()
 {
+    const bool already_locked = compositor_locked_;
+    starting_ = false;
     saw_ready_ = true;
-    locked_ = true;
-    locked_since_ = clock_();
+    compositor_locked_ = true;
+    if (!already_locked) {
+        locked_since_ = clock_();
+    }
     login_.set_locked(true);
     if (release_pending_) {
         drop();
@@ -155,18 +159,39 @@ void SessionDaemon::on_child_ready()
     }
 }
 
-void SessionDaemon::on_child_exited()
+bool SessionDaemon::on_child_exited(bool clean_exit, bool fatal_compositor)
 {
-    const bool was_locked = locked_ || saw_ready_;
-    locked_ = false;
+    starting_ = false;
     saw_ready_ = false;
+    if (!clean_exit && !fatal_compositor && compositor_locked_) {
+        // The locker crashed while the compositor is still holding the lock.
+        // Keep LockedHint true and tell the runtime to respawn a fresh locker.
+        return true;
+    }
+    const bool was_locked = compositor_locked_;
+    compositor_locked_ = false;
     if (was_locked) {
         login_.set_locked(false);
     }
+    if (release_pending_) {
+        drop();
+        release_pending_ = false;
+    }
+    return false;
 }
 
 void SessionDaemon::on_ready_timeout()
 {
+    if (release_pending_) {
+        drop();
+        release_pending_ = false;
+    }
+}
+
+void SessionDaemon::on_spawn_timeout()
+{
+    starting_ = false;
+    saw_ready_ = false;
     if (release_pending_) {
         drop();
         release_pending_ = false;
@@ -180,9 +205,17 @@ void SessionDaemon::on_lock_request()
 
 void SessionDaemon::on_unlock_signal()
 {
-    if (config_.logind.honor_unlock_signal) {
-        locked_ = false;
-        saw_ready_ = false;
+    if (!config_.logind.honor_unlock_signal) {
+        return;
+    }
+    const bool active = starting_ || saw_ready_ || compositor_locked_;
+    starting_ = false;
+    saw_ready_ = false;
+    compositor_locked_ = false;
+    if (active && unlock_child_) {
+        unlock_child_();
+    }
+    if (active) {
         login_.set_locked(false);
     }
 }
@@ -190,6 +223,11 @@ void SessionDaemon::on_unlock_signal()
 void SessionDaemon::set_reload(Reload reload)
 {
     reload_ = std::move(reload);
+}
+
+void SessionDaemon::set_unlock_child(UnlockChild unlock_child)
+{
+    unlock_child_ = std::move(unlock_child);
 }
 
 void SessionDaemon::apply_config(Config next)
@@ -215,9 +253,12 @@ std::string SessionDaemon::on_line(std::string_view line)
         return "OK\n";
     }
     if (line == "status") {
-        if (locked_) {
+        if (saw_ready_ || compositor_locked_) {
             const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(clock_() - locked_since_).count();
             return "OK locked " + std::to_string(seconds < 0 ? 0 : seconds) + "\n";
+        }
+        if (starting_) {
+            return "OK starting\n";
         }
         return "OK unlocked\n";
     }
@@ -242,12 +283,22 @@ int SessionDaemon::spawns() const
 
 bool SessionDaemon::locked() const
 {
-    return locked_;
+    return saw_ready_ || compositor_locked_;
+}
+
+bool SessionDaemon::starting() const
+{
+    return starting_;
 }
 
 bool SessionDaemon::release_pending() const
 {
     return release_pending_;
+}
+
+const Config& SessionDaemon::config() const
+{
+    return config_;
 }
 
 std::string control_reply(SessionDaemon& daemon, std::string_view line)

@@ -2,9 +2,8 @@
 
 #include <QDBusArgument>
 #include <QDBusConnection>
-#include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusObjectPath>
-#include <QDBusReply>
 #include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
 #include <QVariant>
@@ -18,6 +17,8 @@
 namespace latch {
 namespace {
 
+constexpr int kDbusTimeoutMs = 1000;
+
 QString path_from_display(QDBusArgument argument)
 {
     argument.beginStructure();
@@ -28,10 +29,60 @@ QString path_from_display(QDBusArgument argument)
     return path.path();
 }
 
+QString lookup_session_path(QDBusConnection& bus)
+{
+    if (!bus.isConnected()) {
+        return {};
+    }
+    if (const char* id = std::getenv("XDG_SESSION_ID"); id != nullptr && id[0] != '\0') {
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("GetSession"));
+        call << QString::fromLocal8Bit(id);
+        const QDBusMessage reply = bus.call(call, QDBus::Block, kDbusTimeoutMs);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const auto path = reply.arguments().at(0).value<QDBusObjectPath>().path();
+            if (!path.isEmpty()) {
+                return path;
+            }
+        }
+    }
+    {
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("GetSessionByPID"));
+        call << static_cast<quint32>(getpid());
+        const QDBusMessage reply = bus.call(call, QDBus::Block, kDbusTimeoutMs);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const auto path = reply.arguments().at(0).value<QDBusObjectPath>().path();
+            if (!path.isEmpty()) {
+                return path;
+            }
+        }
+    }
+    {
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1/user/self"),
+            QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+        call << QStringLiteral("org.freedesktop.login1.User") << QStringLiteral("Display");
+        const QDBusMessage reply = bus.call(call, QDBus::Block, kDbusTimeoutMs);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const auto outer = reply.arguments().at(0).value<QDBusVariant>();
+            auto argument = outer.variant().value<QDBusArgument>();
+            if (argument.currentType() == QDBusArgument::StructureType) {
+                return path_from_display(argument);
+            }
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 struct SystemLogin1::Impl {
     int inhibitor = -1;
+    QString cached_session;
+    bool session_checked = false;
 };
 
 SystemLogin1::SystemLogin1()
@@ -56,11 +107,12 @@ bool SystemLogin1::inhibit(std::string_view what)
     if (!bus.isConnected()) {
         return false;
     }
-    QDBusInterface manager(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
-                           QStringLiteral("org.freedesktop.login1.Manager"), bus);
-    const QString which = QString::fromUtf8(what.data(), static_cast<qsizetype>(what.size()));
-    QDBusMessage reply = manager.call(QStringLiteral("Inhibit"), which, QStringLiteral("latch"),
-                                      QStringLiteral("Lock before sleep or shutdown"), QStringLiteral("delay"));
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("Inhibit"));
+    call << QString::fromUtf8(what.data(), static_cast<qsizetype>(what.size())) << QStringLiteral("latch")
+         << QStringLiteral("Lock before sleep or shutdown") << QStringLiteral("delay");
+    const QDBusMessage reply = bus.call(call, QDBus::Block, kDbusTimeoutMs);
     if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
         return false;
     }
@@ -82,35 +134,16 @@ void SystemLogin1::release()
 
 QString SystemLogin1::session_path() const
 {
+    if (impl_->session_checked) {
+        return impl_->cached_session;
+    }
     auto bus = QDBusConnection::systemBus();
     if (!bus.isConnected()) {
         return {};
     }
-    QDBusInterface manager(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
-                           QStringLiteral("org.freedesktop.login1.Manager"), bus);
-    if (const char* id = std::getenv("XDG_SESSION_ID"); id != nullptr && id[0] != '\0') {
-        QDBusReply<QDBusObjectPath> session = manager.call(QStringLiteral("GetSession"), QString::fromLocal8Bit(id));
-        if (session.isValid() && !session.value().path().isEmpty()) {
-            return session.value().path();
-        }
-    }
-    QDBusReply<QDBusObjectPath> by_pid =
-        manager.call(QStringLiteral("GetSessionByPID"), static_cast<uint32_t>(getpid()));
-    if (by_pid.isValid() && !by_pid.value().path().isEmpty()) {
-        return by_pid.value().path();
-    }
-    QDBusInterface user(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1/user/self"),
-                        QStringLiteral("org.freedesktop.DBus.Properties"), bus);
-    QDBusReply<QDBusVariant> display =
-        user.call(QStringLiteral("Get"), QStringLiteral("org.freedesktop.login1.User"), QStringLiteral("Display"));
-    if (!display.isValid()) {
-        return {};
-    }
-    auto argument = display.value().variant().value<QDBusArgument>();
-    if (argument.currentType() != QDBusArgument::StructureType) {
-        return {};
-    }
-    return path_from_display(argument);
+    impl_->cached_session = lookup_session_path(bus);
+    impl_->session_checked = true;
+    return impl_->cached_session;
 }
 
 void SystemLogin1::set_locked(bool locked)
@@ -120,9 +153,15 @@ void SystemLogin1::set_locked(bool locked)
         return;
     }
     auto bus = QDBusConnection::systemBus();
-    QDBusInterface object(QStringLiteral("org.freedesktop.login1"), path,
-                          QStringLiteral("org.freedesktop.login1.Session"), bus);
-    object.call(QStringLiteral("SetLockedHint"), locked);
+    if (!bus.isConnected()) {
+        return;
+    }
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), path, QStringLiteral("org.freedesktop.login1.Session"),
+        QStringLiteral("SetLockedHint"));
+    call << locked;
+    // Non-blocking send so a slow system bus never stalls the Wayland lock loop.
+    (void)bus.send(call);
 }
 
 void SystemLogin1::emit_unlock()
@@ -132,9 +171,13 @@ void SystemLogin1::emit_unlock()
         return;
     }
     auto bus = QDBusConnection::systemBus();
-    QDBusInterface object(QStringLiteral("org.freedesktop.login1"), path,
-                          QStringLiteral("org.freedesktop.login1.Session"), bus);
-    object.call(QStringLiteral("Unlock"));
+    if (!bus.isConnected()) {
+        return;
+    }
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), path, QStringLiteral("org.freedesktop.login1.Session"),
+        QStringLiteral("Unlock"));
+    (void)bus.call(call, QDBus::Block, kDbusTimeoutMs);
 }
 
 } // namespace latch

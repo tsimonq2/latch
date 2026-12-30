@@ -33,6 +33,20 @@ int main()
     const auto doubled = latch::parse_invocation(3, two);
     CHECK(!doubled.error.empty());
 
+    char status[] = "status";
+    char req[] = "--require-lock";
+    char* mismatched[] = {program, status, req};
+    CHECK(!latch::parse_invocation(3, mismatched).error.empty());
+
+    char origin[] = "--show-origin";
+    char* orphan_origin[] = {program, origin};
+    CHECK(!latch::parse_invocation(2, orphan_origin).error.empty());
+
+    char pam[] = "--pam-service";
+    char bad_pam[] = "../evil";
+    char* invalid_pam[] = {program, pam, bad_pam};
+    CHECK(!latch::parse_invocation(3, invalid_pam).error.empty());
+
     setenv("XDG_CONFIG_HOME", "", 1);
     setenv("HOME", "/home/ada", 1);
     unsetenv("XDG_CONFIG_DIRS");
@@ -41,6 +55,13 @@ int main()
     CHECK(*home.config_home == "/home/ada/.config");
     CHECK(home.config_dirs.size() == 1);
 
+    // Relative XDG_CONFIG_HOME is ignored per XDG spec, falling back to $HOME/.config.
+    setenv("XDG_CONFIG_HOME", "relative/dir", 1);
+    const auto rel_xdg = latch::request_from_environment(std::nullopt);
+    CHECK(rel_xdg.config_home.has_value());
+    CHECK(*rel_xdg.config_home == "/home/ada/.config");
+
+    setenv("XDG_CONFIG_HOME", "", 1);
     setenv("HOME", "relative", 1);
     const auto relative = latch::request_from_environment(std::nullopt);
     CHECK(!relative.config_home.has_value());

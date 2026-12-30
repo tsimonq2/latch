@@ -5,56 +5,44 @@
 #include "logind.hpp"
 #include "unique_fd.hpp"
 
-#include <QDBusConnection>
 #include <QCoreApplication>
+#include <QDBusConnection>
 #include <QSocketNotifier>
 #include <QTimer>
 
+#include <fcntl.h>
 #include <sys/file.h>
 #include <sys/pidfd.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace latch {
 namespace {
 
-std::filesystem::path runtime_dir()
-{
-    const char* dir = std::getenv("XDG_RUNTIME_DIR");
-    if (dir == nullptr || dir[0] != '/') {
-        return {};
-    }
-    return std::filesystem::path(dir) / "latch";
-}
+int g_signal_write_fd = -1;
 
-std::filesystem::path socket_path()
+void on_term_signal(int)
 {
-    const auto dir = runtime_dir();
-    if (dir.empty()) {
-        return {};
+    const int saved = errno;
+    if (g_signal_write_fd >= 0) {
+        const char byte = 'q';
+        if (write(g_signal_write_fd, &byte, 1) < 0) {
+        }
     }
-    return dir / "control.sock";
-}
-
-bool peer_is_us(int fd)
-{
-    ucred cred{};
-    socklen_t len = sizeof cred;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
-        return false;
-    }
-    return cred.uid == geteuid();
+    errno = saved;
 }
 
 bool prepare_directory(const std::filesystem::path& dir, UniqueFd& dirfd)
@@ -79,22 +67,100 @@ bool prepare_directory(const std::filesystem::path& dir, UniqueFd& dirfd)
     return true;
 }
 
+void send_all_and_close(int fd, std::string_view reply)
+{
+    std::size_t sent = 0;
+    while (sent < reply.size()) {
+        const ssize_t n = send(fd, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        sent += static_cast<std::size_t>(n);
+    }
+    close(fd);
+}
+
+std::string resolve_lock_program(const std::filesystem::path& configured)
+{
+    if (!configured.empty() && configured != "/proc/self/exe") {
+        return configured.string();
+    }
+    char exe[4096] = {};
+    const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (length > 0 && static_cast<size_t>(length) < sizeof exe - 1) {
+        exe[length] = '\0';
+        std::string program(exe, static_cast<size_t>(length));
+        constexpr std::string_view kDeleted = " (deleted)";
+        if (program.ends_with(kDeleted)) {
+            std::string stripped = program.substr(0, program.size() - kDeleted.size());
+            if (!stripped.empty() && access(stripped.c_str(), X_OK) == 0) {
+                return stripped;
+            }
+        } else if (access(program.c_str(), X_OK) == 0) {
+            return program;
+        }
+    }
+#ifdef LATCH_INSTALL_BINDIR
+    const std::string installed = std::string(LATCH_INSTALL_BINDIR) + "/latch";
+    if (access(installed.c_str(), X_OK) == 0) {
+        return installed;
+    }
+#endif
+    return {};
+}
+
 class DaemonLoop : public QObject {
     Q_OBJECT
 public:
     DaemonLoop(Config config, SystemLogin1& login, std::function<std::expected<Config, std::string>()> reload,
-               std::filesystem::path program, QObject* parent = nullptr)
+               DaemonOptions options, QObject* parent = nullptr)
         : QObject(parent)
         , login_(login)
         , daemon_(std::move(config), login_, [this] { spawn(); })
-        , program_(std::move(program))
+        , options_(std::move(options))
     {
         if (reload) {
             daemon_.set_reload(std::move(reload));
         }
+        daemon_.set_unlock_child([this] { signal_child_unlock(); });
+
         ready_timer_.setSingleShot(true);
         ready_timer_.setInterval(4000);
         connect(&ready_timer_, &QTimer::timeout, this, [this] { daemon_.on_ready_timeout(); });
+
+        spawn_timer_.setSingleShot(true);
+        spawn_timer_.setInterval(6000);
+        connect(&spawn_timer_, &QTimer::timeout, this, [this] { on_spawn_timeout(); });
+
+        respawn_timer_.setSingleShot(true);
+        connect(&respawn_timer_, &QTimer::timeout, this, [this] {
+            if (child_pid_ <= 0 && daemon_.locked()) {
+                daemon_.on_lock_request();
+            }
+        });
+
+        stable_timer_.setSingleShot(true);
+        stable_timer_.setInterval(3000);
+        connect(&stable_timer_, &QTimer::timeout, this, [this] { crash_backoff_ms_ = 0; });
+    }
+
+    ~DaemonLoop() override
+    {
+        clear_ready_watch();
+        clear_pidfd_watch();
+        if (notifier_ != nullptr) {
+            notifier_->setEnabled(false);
+            notifier_ = nullptr;
+        }
+        if (signal_notifier_ != nullptr) {
+            signal_notifier_->setEnabled(false);
+            signal_notifier_ = nullptr;
+        }
+        g_signal_write_fd = -1;
+        finish_lock_clients("ERR daemon stopping\n");
     }
 
     bool listen()
@@ -105,14 +171,17 @@ public:
         }
         const auto lock_path = dir / "daemon.lock";
         lock_fd_.reset(open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
-        if (!lock_fd_ || flock(lock_fd_.get(), LOCK_EX | LOCK_NB) != 0) {
-            already_ = static_cast<bool>(lock_fd_);
+        if (!lock_fd_) {
             return false;
         }
-        const auto path = socket_path();
+        if (flock(lock_fd_.get(), LOCK_EX | LOCK_NB) != 0) {
+            already_ = (errno == EWOULDBLOCK || errno == EAGAIN);
+            return false;
+        }
+        const auto path = control_socket_path();
         std::error_code ec;
         std::filesystem::remove(path, ec);
-        listen_fd_.reset(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        listen_fd_.reset(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
         if (!listen_fd_) {
             return false;
         }
@@ -123,17 +192,31 @@ public:
             return false;
         }
         std::memcpy(address.sun_path, text.data(), text.size() + 1);
-        const mode_t previous = umask(0077);
         const int bound = bind(listen_fd_.get(), reinterpret_cast<sockaddr*>(&address), sizeof address);
-        umask(previous);
-        if (bound != 0 || ::listen(listen_fd_.get(), 4) != 0) {
-            return false;
-        }
-        if (chmod(path.c_str(), 0600) != 0) {
+        if (bound != 0 || chmod(path.c_str(), 0600) != 0 || ::listen(listen_fd_.get(), 8) != 0) {
             return false;
         }
         notifier_ = new QSocketNotifier(listen_fd_.get(), QSocketNotifier::Read, this);
         connect(notifier_, &QSocketNotifier::activated, this, [this] { accept_one(); });
+
+        int sig_pipe[2] = {-1, -1};
+        if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+            signal_read_fd_.reset(sig_pipe[0]);
+            signal_write_fd_.reset(sig_pipe[1]);
+            g_signal_write_fd = signal_write_fd_.get();
+            std::signal(SIGTERM, on_term_signal);
+            std::signal(SIGINT, on_term_signal);
+            signal_notifier_ = new QSocketNotifier(signal_read_fd_.get(), QSocketNotifier::Read, this);
+            connect(signal_notifier_, &QSocketNotifier::activated, this, [this] {
+                char buf[16];
+                while (read(signal_read_fd_.get(), buf, sizeof buf) > 0) {
+                }
+                if (auto* app = QCoreApplication::instance()) {
+                    app->quit();
+                }
+            });
+        }
+
         auto bus = QDBusConnection::systemBus();
         if (bus.isConnected()) {
             bus.connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
@@ -164,17 +247,65 @@ public slots:
     void session_unlock() { daemon_.on_unlock_signal(); }
 
 private:
+    void clear_pidfd_watch()
+    {
+        if (pidfd_notifier_ != nullptr) {
+            pidfd_notifier_->setEnabled(false);
+            pidfd_notifier_->deleteLater();
+            pidfd_notifier_ = nullptr;
+        }
+        if (poll_child_timer_ != nullptr) {
+            poll_child_timer_->stop();
+            poll_child_timer_->deleteLater();
+            poll_child_timer_ = nullptr;
+        }
+        pidfd_.reset();
+    }
+
+    void clear_ready_watch()
+    {
+        if (ready_notifier_ != nullptr) {
+            ready_notifier_->setEnabled(false);
+            ready_notifier_->deleteLater();
+            ready_notifier_ = nullptr;
+        }
+        ready_fd_.reset();
+    }
+
+    void finish_lock_clients(std::string_view reply)
+    {
+        auto clients = std::move(pending_lock_clients_);
+        pending_lock_clients_.clear();
+        for (int fd : clients) {
+            send_all_and_close(fd, reply);
+        }
+    }
+
+    void signal_child_unlock()
+    {
+        respawn_timer_.stop();
+        if (unlock_write_fd_) {
+            const char byte = 'U';
+            if (write(unlock_write_fd_.get(), &byte, 1) < 0) {
+            }
+            unlock_write_fd_.reset();
+        }
+    }
+
+    void schedule_respawn()
+    {
+        const int delay = crash_backoff_ms_;
+        crash_backoff_ms_ = crash_backoff_ms_ == 0 ? 250 : std::min(crash_backoff_ms_ * 2, 5000);
+        respawn_timer_.start(delay);
+    }
+
     bool child_alive()
     {
         if (child_pid_ <= 0) {
             return false;
         }
-        int status = 0;
-        const pid_t got = waitpid(child_pid_, &status, WNOHANG);
-        if (got == child_pid_) {
-            child_pid_ = -1;
-            pidfd_.reset();
-            daemon_.on_child_exited();
+        note_child_gone();
+        if (child_pid_ <= 0) {
             return false;
         }
         return kill(child_pid_, 0) == 0;
@@ -188,37 +319,87 @@ private:
         } else {
             daemon_.on_prepare_shutdown(starting, alive);
         }
-        if (starting) {
+        if (starting && daemon_.release_pending()) {
             ready_timer_.start();
-        } else {
+        } else if (!starting) {
             ready_timer_.stop();
         }
     }
 
+    void handle_client_line(int client, std::string_view line)
+    {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.remove_suffix(1);
+        }
+        if (line == "lock") {
+            if (daemon_.locked() && !daemon_.starting() && child_alive()) {
+                send_all_and_close(client, "OK\n");
+                return;
+            }
+            if (pending_lock_clients_.size() >= 32) {
+                send_all_and_close(client, "ERR too many pending requests\n");
+                return;
+            }
+            pending_lock_clients_.push_back(client);
+            daemon_.on_lock_request();
+            return;
+        }
+        const auto reply = daemon_.on_line(line);
+        send_all_and_close(client, reply);
+    }
+
     void accept_one()
     {
-        const int client = accept4(listen_fd_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-        if (client < 0) {
-            return;
+        while (true) {
+            const int client = accept4(listen_fd_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (client < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return;
+            }
+            if (!peer_is_us(client) || active_readers_ >= 16) {
+                close(client);
+                continue;
+            }
+            ++active_readers_;
+            auto* note = new QSocketNotifier(client, QSocketNotifier::Read, this);
+            auto* timer = new QTimer(this);
+            timer->setSingleShot(true);
+            timer->setInterval(500);
+
+            auto cleanup = [this, note, timer]() {
+                note->setEnabled(false);
+                note->deleteLater();
+                timer->stop();
+                timer->deleteLater();
+                if (active_readers_ > 0) {
+                    --active_readers_;
+                }
+            };
+
+            connect(timer, &QTimer::timeout, this, [client, cleanup]() {
+                cleanup();
+                close(client);
+            });
+            connect(note, &QSocketNotifier::activated, this, [this, client, cleanup]() {
+                char buffer[256] = {};
+                ssize_t got = 0;
+                do {
+                    got = read(client, buffer, sizeof buffer - 1);
+                } while (got < 0 && errno == EINTR);
+                if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    return;
+                }
+                cleanup();
+                if (got > 0) {
+                    handle_client_line(client, std::string_view(buffer, static_cast<size_t>(got)));
+                } else {
+                    close(client);
+                }
+            });
+            timer->start();
         }
-        if (!peer_is_us(client)) {
-            close(client);
-            return;
-        }
-        pollfd wait{};
-        wait.fd = client;
-        wait.events = POLLIN;
-        if (poll(&wait, 1, 500) <= 0) {
-            close(client);
-            return;
-        }
-        char buffer[256] = {};
-        const ssize_t got = read(client, buffer, sizeof buffer - 1);
-        if (got > 0) {
-            const auto reply = daemon_.on_line(std::string_view(buffer, static_cast<size_t>(got)));
-            (void)send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
-        }
-        close(client);
     }
 
     void note_child_gone()
@@ -231,116 +412,206 @@ private:
         if (got == 0) {
             return;
         }
+        if (got < 0 && errno == EINTR) {
+            return;
+        }
         child_pid_ = -1;
-        pidfd_.reset();
-        ready_timer_.stop();
-        daemon_.on_child_exited();
+        clear_pidfd_watch();
+        clear_ready_watch();
+        unlock_write_fd_.reset();
+        spawn_timer_.stop();
+        stable_timer_.stop();
+        const bool clean_exit = (got > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        const bool fatal_compositor =
+            (got > 0 && WIFEXITED(status) && (WEXITSTATUS(status) == 3 || WEXITSTATUS(status) == 5));
+        const bool should_respawn = daemon_.on_child_exited(clean_exit, fatal_compositor);
+        if (should_respawn) {
+            schedule_respawn();
+        } else {
+            ready_timer_.stop();
+            crash_backoff_ms_ = 0;
+            finish_lock_clients(clean_exit ? "OK\n" : "ERR lock failed\n");
+        }
+    }
+
+    void on_spawn_timeout()
+    {
+        if (!daemon_.starting()) {
+            return;
+        }
+        const pid_t stuck = child_pid_;
+        clear_ready_watch();
+        unlock_write_fd_.reset();
+        finish_lock_clients("ERR lock timed out\n");
+        daemon_.on_spawn_timeout();
+        if (stuck > 0) {
+            (void)kill(stuck, SIGTERM);
+            QTimer::singleShot(500, this, [this, stuck] {
+                if (child_pid_ == stuck) {
+                    (void)kill(stuck, SIGKILL);
+                }
+            });
+        }
     }
 
     void watch_child(pid_t pid)
     {
+        clear_pidfd_watch();
         child_pid_ = pid;
         const int raw = static_cast<int>(syscall(SYS_pidfd_open, pid, static_cast<unsigned int>(PIDFD_NONBLOCK)));
         if (raw < 0) {
-            auto* timer = new QTimer(this);
-            timer->setInterval(200);
-            connect(timer, &QTimer::timeout, this, [this, timer] {
-                note_child_gone();
-                if (child_pid_ < 0) {
-                    timer->stop();
-                    timer->deleteLater();
-                }
-            });
-            timer->start();
+            poll_child_timer_ = new QTimer(this);
+            poll_child_timer_->setInterval(200);
+            connect(poll_child_timer_, &QTimer::timeout, this, [this] { note_child_gone(); });
+            poll_child_timer_->start();
             return;
         }
         pidfd_.reset(raw);
-        auto* note = new QSocketNotifier(pidfd_.get(), QSocketNotifier::Read, this);
-        connect(note, &QSocketNotifier::activated, this, [this, note] {
-            note_child_gone();
-            note->setEnabled(false);
-            note->deleteLater();
-        });
+        pidfd_notifier_ = new QSocketNotifier(pidfd_.get(), QSocketNotifier::Read, this);
+        connect(pidfd_notifier_, &QSocketNotifier::activated, this, [this] { note_child_gone(); });
     }
 
     void spawn()
     {
-        std::string program = program_.string();
-        if (program.empty() || program == "/proc/self/exe") {
-            char exe[4096] = {};
-            const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
-            if (length <= 0 || static_cast<size_t>(length) >= sizeof exe - 1) {
-                daemon_.on_child_exited();
-                return;
+        respawn_timer_.stop();
+        clear_ready_watch();
+        unlock_write_fd_.reset();
+
+        const std::string program = resolve_lock_program(options_.lock_program);
+        if (program.empty()) {
+            const bool should_respawn = daemon_.on_child_exited(false, false);
+            finish_lock_clients("ERR cannot find latch binary\n");
+            if (should_respawn) {
+                schedule_respawn();
             }
-            exe[length] = '\0';
-            program.assign(exe, static_cast<size_t>(length));
-            if (program.find(" (deleted)") != std::string::npos) {
-                daemon_.on_child_exited();
-                return;
-            }
-        }
-        int pipe_fd[2] = {-1, -1};
-        if (pipe2(pipe_fd, O_CLOEXEC) != 0) {
-            daemon_.on_child_exited();
             return;
         }
+
+        int ready_pipe[2] = {-1, -1};
+        if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
+            const bool should_respawn = daemon_.on_child_exited(false, false);
+            finish_lock_clients("ERR lock failed\n");
+            if (should_respawn) {
+                schedule_respawn();
+            }
+            return;
+        }
+        int unlock_pipe[2] = {-1, -1};
+        if (pipe2(unlock_pipe, O_CLOEXEC) != 0) {
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            const bool should_respawn = daemon_.on_child_exited(false, false);
+            finish_lock_clients("ERR lock failed\n");
+            if (should_respawn) {
+                schedule_respawn();
+            }
+            return;
+        }
+
+        std::vector<std::string> arg_storage;
+        arg_storage.push_back(program);
+        arg_storage.push_back("lock");
+        arg_storage.push_back("--ready-fd");
+        arg_storage.push_back("3");
+        arg_storage.push_back("--unlock-fd");
+        arg_storage.push_back("4");
+        if (options_.config_path) {
+            arg_storage.push_back("--config");
+            arg_storage.push_back(options_.config_path->string());
+        }
+        if (!options_.pam_service.empty()) {
+            arg_storage.push_back("--pam-service");
+            arg_storage.push_back(options_.pam_service);
+        }
+        std::vector<char*> argv;
+        argv.reserve(arg_storage.size() + 1);
+        for (auto& s : arg_storage) {
+            argv.push_back(s.data());
+        }
+        argv.push_back(nullptr);
+
         const pid_t pid = fork();
         if (pid < 0) {
-            close(pipe_fd[0]);
-            close(pipe_fd[1]);
-            daemon_.on_child_exited();
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            close(unlock_pipe[0]);
+            close(unlock_pipe[1]);
+            const bool should_respawn = daemon_.on_child_exited(false, false);
+            finish_lock_clients("ERR lock failed\n");
+            if (should_respawn) {
+                schedule_respawn();
+            }
             return;
         }
         if (pid == 0) {
-            if (pipe_fd[1] != 3) {
-                if (dup2(pipe_fd[1], 3) < 0) {
-                    _exit(127);
-                }
-                close(pipe_fd[1]);
-            } else if (fcntl(3, F_SETFD, 0) != 0) {
+            // Move pipe fds >= 5 first so dup2 onto 3 and 4 cannot collide.
+            const int ready_src = fcntl(ready_pipe[1], F_DUPFD_CLOEXEC, 5);
+            const int unlock_src = fcntl(unlock_pipe[0], F_DUPFD_CLOEXEC, 5);
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            close(unlock_pipe[0]);
+            close(unlock_pipe[1]);
+            if (ready_src < 0 || unlock_src < 0 || dup2(ready_src, 3) < 0 || dup2(unlock_src, 4) < 0) {
                 _exit(127);
             }
-            if (pipe_fd[0] != 3) {
-                close(pipe_fd[0]);
-            }
-            execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", nullptr);
+            close(ready_src);
+            close(unlock_src);
+            execv(argv[0], argv.data());
             _exit(127);
         }
-        close(pipe_fd[1]);
+
+        close(ready_pipe[1]);
+        close(unlock_pipe[0]);
+        ready_fd_.reset(ready_pipe[0]);
+        unlock_write_fd_.reset(unlock_pipe[1]);
         watch_child(pid);
-        auto* ready = new QSocketNotifier(pipe_fd[0], QSocketNotifier::Read, this);
-        connect(ready, &QSocketNotifier::activated, this, [this, ready] {
+        spawn_timer_.start();
+
+        ready_notifier_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);
+        connect(ready_notifier_, &QSocketNotifier::activated, this, [this] {
             char byte = 0;
-            const ssize_t n = read(ready->socket(), &byte, 1);
-            close(ready->socket());
-            ready->setEnabled(false);
-            ready->deleteLater();
+            ssize_t n = 0;
+            do {
+                n = read(ready_fd_.get(), &byte, 1);
+            } while (n < 0 && errno == EINTR);
+            clear_ready_watch();
             if (n == 1 && byte == '\n') {
-                daemon_.on_child_ready();
                 ready_timer_.stop();
+                spawn_timer_.stop();
+                daemon_.on_child_ready();
+                finish_lock_clients("OK\n");
+                stable_timer_.start();
                 return;
             }
+            // Child closed ready fd without signalling ready. Reap without
+            // blocking; if it is still running, spawn_timer_ will clean it up.
             note_child_gone();
-            if (child_pid_ > 0) {
-                int status = 0;
-                waitpid(child_pid_, &status, 0);
-                child_pid_ = -1;
-                pidfd_.reset();
-                daemon_.on_child_exited();
-            }
         });
     }
 
     SystemLogin1& login_;
     SessionDaemon daemon_;
-    std::filesystem::path program_;
+    DaemonOptions options_;
     UniqueFd dirfd_;
     UniqueFd lock_fd_;
     UniqueFd listen_fd_;
     UniqueFd pidfd_;
+    UniqueFd ready_fd_;
+    UniqueFd unlock_write_fd_;
+    UniqueFd signal_read_fd_;
+    UniqueFd signal_write_fd_;
     QSocketNotifier* notifier_ = nullptr;
+    QSocketNotifier* pidfd_notifier_ = nullptr;
+    QSocketNotifier* ready_notifier_ = nullptr;
+    QSocketNotifier* signal_notifier_ = nullptr;
+    QTimer* poll_child_timer_ = nullptr;
     QTimer ready_timer_;
+    QTimer spawn_timer_;
+    QTimer respawn_timer_;
+    QTimer stable_timer_;
+    std::vector<int> pending_lock_clients_;
+    int active_readers_ = 0;
+    int crash_backoff_ms_ = 0;
     pid_t child_pid_ = -1;
     bool already_ = false;
 };
@@ -348,10 +619,10 @@ private:
 } // namespace
 
 int run_daemon(const Config& config, std::function<std::expected<Config, std::string>()> reload,
-               std::filesystem::path lock_program)
+               DaemonOptions options)
 {
     SystemLogin1 login;
-    DaemonLoop loop(config, login, std::move(reload), std::move(lock_program));
+    DaemonLoop loop(config, login, std::move(reload), std::move(options));
     if (!loop.listen()) {
         return loop.already() ? 0 : 4;
     }

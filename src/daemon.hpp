@@ -27,26 +27,33 @@ public:
     using Spawn = std::function<void()>;
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
     using Reload = std::function<std::expected<Config, std::string>()>;
+    using UnlockChild = std::function<void()>;
 
     SessionDaemon(Config config, Login1& login, Spawn spawn, Clock clock = {});
 
     void on_prepare_sleep(bool sleeping, bool child_alive);
     void on_prepare_shutdown(bool shutting_down, bool child_alive);
     void on_child_ready();
-    void on_child_exited();
+    // Returns true if the locker died unexpectedly while the compositor still
+    // holds the session lock and the runtime should respawn it.
+    bool on_child_exited(bool clean_exit = true, bool fatal_compositor = false);
     void on_ready_timeout();
+    void on_spawn_timeout();
     void on_lock_request();
     void on_unlock_signal();
     void set_reload(Reload reload);
+    void set_unlock_child(UnlockChild unlock_child);
     std::string on_line(std::string_view line);
 
     int spawns() const;
     bool locked() const;
+    bool starting() const;
     bool release_pending() const;
+    const Config& config() const;
 
 private:
     void spawn_if_needed();
-    void on_prepare(bool starting, bool child_alive, bool enabled, bool relock);
+    void on_prepare(bool starting, bool child_alive, bool enabled, bool relock, std::string_view kind);
     void apply_config(Config next);
     std::string inhibit_what() const;
     bool wants_inhibit() const;
@@ -58,13 +65,15 @@ private:
     Spawn spawn_;
     Clock clock_;
     Reload reload_;
+    UnlockChild unlock_child_;
     bool holding_ = false;
     std::string held_what_;
     bool release_pending_ = false;
-    bool locked_ = false;
+    bool starting_ = false;
+    bool saw_ready_ = false;
+    bool compositor_locked_ = false;
     std::chrono::steady_clock::time_point locked_since_{};
     int spawns_ = 0;
-    bool saw_ready_ = false;
 };
 
 // One control line in, one line out. The line includes its trailing newline

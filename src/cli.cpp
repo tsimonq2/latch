@@ -1,5 +1,7 @@
 #include "cli.hpp"
 
+#include "auth.hpp"
+
 #include <cstdlib>
 #include <string>
 
@@ -26,6 +28,17 @@ Invocation::Command command_from(const std::string& text)
         return Invocation::Command::Reload;
     }
     return Invocation::Command::Lock;
+}
+
+bool parse_fd(const char* value, int& out)
+{
+    char* end = nullptr;
+    const long number = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || number < 3 || number > 1024) {
+        return false;
+    }
+    out = static_cast<int>(number);
+    return true;
 }
 
 } // namespace
@@ -68,16 +81,26 @@ Invocation parse_invocation(int argc, char** argv)
             if (value == nullptr) {
                 return parsed;
             }
-            char* end = nullptr;
-            const long number = std::strtol(value, &end, 10);
-            if (end == value || *end != '\0' || number < 3 || number > 1024) {
+            if (!parse_fd(value, parsed.ready_fd)) {
                 parsed.error = "ready fd must be an integer >= 3";
                 return parsed;
             }
-            parsed.ready_fd = static_cast<int>(number);
+        } else if (arg == "--unlock-fd") {
+            const char* value = need_value("--unlock-fd");
+            if (value == nullptr) {
+                return parsed;
+            }
+            if (!parse_fd(value, parsed.unlock_fd)) {
+                parsed.error = "unlock fd must be an integer >= 3";
+                return parsed;
+            }
         } else if (arg == "--pam-service") {
             const char* value = need_value("--pam-service");
             if (value == nullptr) {
+                return parsed;
+            }
+            if (!valid_pam_service_name(value)) {
+                parsed.error = "invalid pam service";
                 return parsed;
             }
             parsed.pam_service = value;
@@ -93,6 +116,30 @@ Invocation parse_invocation(int argc, char** argv)
             return parsed;
         }
     }
+
+    if (parsed.show_origin && !parsed.print_config) {
+        parsed.error = "--show-origin requires --print-config";
+        return parsed;
+    }
+    if (parsed.ready_fd >= 0 && parsed.unlock_fd == parsed.ready_fd) {
+        parsed.error = "--ready-fd and --unlock-fd must differ";
+        return parsed;
+    }
+    const bool lock_only = parsed.require_lock || parsed.ready_fd >= 0 || parsed.unlock_fd >= 0;
+    if (lock_only && (parsed.print_config || parsed.command != Invocation::Command::Lock)) {
+        parsed.error = "--require-lock, --ready-fd, and --unlock-fd only apply to lock";
+        return parsed;
+    }
+    if (parsed.command == Invocation::Command::Status || parsed.command == Invocation::Command::Reload) {
+        if (parsed.print_config || parsed.config.has_value() || !parsed.pam_service.empty()) {
+            parsed.error = "status and reload do not take config or pam options";
+            return parsed;
+        }
+    }
+    if (parsed.command == Invocation::Command::Settings && !parsed.pam_service.empty()) {
+        parsed.error = "--pam-service does not apply to settings";
+        return parsed;
+    }
     return parsed;
 }
 
@@ -105,7 +152,9 @@ LoadRequest request_from_environment(const std::optional<std::filesystem::path>&
     if (home_env != nullptr && home_env[0] == '/') {
         home = home_env;
         home_set = true;
-    } else if ((home_env == nullptr || home_env[0] == '\0') && user_home != nullptr && user_home[0] == '/') {
+    } else if (user_home != nullptr && user_home[0] == '/') {
+        // Per the XDG Base Directory Specification, a relative XDG_CONFIG_HOME
+        // is invalid and must be ignored, falling back to $HOME/.config.
         home = std::string(user_home) + "/.config";
         home_set = true;
     }
