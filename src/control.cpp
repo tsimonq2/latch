@@ -2,6 +2,7 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -32,7 +33,7 @@ bool peer_is_us(int fd)
 
 } // namespace
 
-bool ask_daemon(const std::string& command, std::string& reply)
+bool ask_daemon(const std::string& command, std::string& reply, int timeout_ms)
 {
     const auto path = socket_path();
     if (path.empty()) {
@@ -56,6 +57,13 @@ bool ask_daemon(const std::string& command, std::string& reply)
     }
     const auto line = command + "\n";
     if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) < 0) {
+        close(fd);
+        return false;
+    }
+    pollfd wait{};
+    wait.fd = fd;
+    wait.events = POLLIN;
+    if (poll(&wait, 1, timeout_ms) <= 0) {
         close(fd);
         return false;
     }
