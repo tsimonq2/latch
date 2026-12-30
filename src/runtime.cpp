@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "daemon.hpp"
 #include "logind.hpp"
+#include "spawn_path.hpp"
 #include "unique_fd.hpp"
 
 #include <QDBusConnection>
@@ -25,6 +26,7 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -363,8 +365,17 @@ private:
                 return;
             }
             exe[length] = '\0';
-            program.assign(exe, static_cast<size_t>(length));
-            if (program.find(" (deleted)") != std::string::npos) {
+            program = usable_exe_path(std::string(exe, static_cast<size_t>(length)));
+            if (program.empty()) {
+                std::cerr << "latch: cannot spawn locker after upgrade; executable is missing\n";
+                daemon_.on_child_exited();
+                finish_lock_clients("ERR lock failed\n");
+                return;
+            }
+        } else {
+            program = usable_exe_path(std::move(program));
+            if (program.empty()) {
+                std::cerr << "latch: locker executable is missing or not executable\n";
                 daemon_.on_child_exited();
                 finish_lock_clients("ERR lock failed\n");
                 return;

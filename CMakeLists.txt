@@ -216,6 +216,12 @@ install(FILES data/latch-autostart.desktop DESTINATION ${CMAKE_INSTALL_SYSCONFDI
 install(FILES data/config.yaml DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/latch)
 install(FILES data/pam/latch DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/pam.d)
 
+add_executable(spawn_path_test tests/spawn_path_test.cpp)
+target_link_libraries(spawn_path_test PRIVATE latch_compiler)
+target_include_directories(spawn_path_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(spawn_path_test)
+add_test(NAME spawn_path COMMAND spawn_path_test)
+
 add_executable(cli_test tests/cli_test.cpp src/cli.cpp)
 target_link_libraries(cli_test PRIVATE latch_config)
 target_include_directories(cli_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
