@@ -408,7 +408,9 @@ void test_round_trip(bool immediate)
     CHECK(pipe(ready_pipe) == 0);
     latch::SessionRequest request;
     request.ready_fd = ready_pipe[1];
-    request.authenticate = [](std::string_view password) { return password == "secret"; };
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
     request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
         for (int y = 0; y < paint.height; ++y) {
             auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);

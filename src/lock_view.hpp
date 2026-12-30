@@ -20,7 +20,7 @@ public:
     void apply(const Config& config, bool show_field);
     void set_clock(const QString& clock, const QString& date);
     void set_typed(int count);
-    void set_failed(bool failed);
+    void set_failed(bool failed, std::string_view detail = {});
     void set_checking(bool checking);
     void set_caps_lock(bool on);
     void set_focused(bool focused);
@@ -42,6 +42,7 @@ private:
     Config config_{};
     bool show_field_ = true;
     bool failed_ = false;
+    std::string fail_detail_;
     bool checking_ = false;
     bool focused_ = false;
     QLabel* clock_ = nullptr;

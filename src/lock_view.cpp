@@ -80,7 +80,8 @@ void LockView::apply(const Config& config, bool show_field)
     set_clock(strftime_now(config.ui.clock_format, now), strftime_now(config.ui.date_format, now));
     field_->setPlaceholderText(QString::fromStdString(config.ui.prompt));
     other_->setText(QString::fromStdString(config.ui.other_output_text));
-    fail_->setText(failed_ ? QString::fromStdString(config.ui.fail_text) : QString());
+    fail_->setText(failed_ ? QString::fromStdString(fail_detail_.empty() ? config.ui.fail_text : fail_detail_)
+                           : QString());
     field_->setVisible(show_field_);
     other_->setVisible(!show_field_);
     restyle();
@@ -106,10 +107,12 @@ void LockView::set_typed(int count)
     }
 }
 
-void LockView::set_failed(bool failed)
+void LockView::set_failed(bool failed, std::string_view detail)
 {
     failed_ = failed;
-    fail_->setText(failed ? QString::fromStdString(config_.ui.fail_text) : QString());
+    fail_detail_ = std::string(detail);
+    const std::string& text = fail_detail_.empty() ? config_.ui.fail_text : fail_detail_;
+    fail_->setText(failed ? QString::fromStdString(text) : QString());
     restyle();
 }
 
@@ -287,7 +290,7 @@ void render_lock_frame(const Config& config, const PaintRequest& request, uint8_
     view.apply(config, request.show_field);
     view.set_typed(request.typed);
     view.set_focused(request.focused);
-    view.set_failed(request.failed);
+    view.set_failed(request.failed, request.fail_message);
     view.set_checking(request.checking);
     view.set_caps_lock(request.caps_lock);
     view.set_column_opacity(1);

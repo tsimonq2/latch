@@ -19,6 +19,8 @@ namespace {
 
 struct Conversation {
     SecretBuffer password;
+    std::string error_msg;
+    std::string info_msg;
 };
 
 bool service_name_ok(const std::string& service)
@@ -93,7 +95,20 @@ int pam_conversation(int count, const pam_message** messages, pam_response** res
             return PAM_CONV_ERR;
         }
         const int style = messages[i]->msg_style;
-        if (style == PAM_TEXT_INFO || style == PAM_ERROR_MSG) {
+        if (style == PAM_ERROR_MSG || style == PAM_TEXT_INFO) {
+            if (messages[i]->msg != nullptr && messages[i]->msg[0] != '\0') {
+                std::string text = messages[i]->msg;
+                for (char& c : text) {
+                    if (c == '\n' || c == '\r') {
+                        c = ' ';
+                    }
+                }
+                if (style == PAM_ERROR_MSG) {
+                    conversation->error_msg = std::move(text);
+                } else {
+                    conversation->info_msg = std::move(text);
+                }
+            }
             continue;
         }
         if (style != PAM_PROMPT_ECHO_OFF) {
@@ -157,8 +172,14 @@ AuthResult authenticate_with(const PamCalls& calls,
         result.ok = true;
     } else {
         const int err = authenticated != PAM_SUCCESS ? authenticated : account;
-        const char* text = calls.strerror != nullptr ? calls.strerror(handle, err) : nullptr;
-        result.message = text != nullptr ? text : "authentication failed";
+        if (!conversation.error_msg.empty()) {
+            result.message = conversation.error_msg;
+        } else if (!conversation.info_msg.empty()) {
+            result.message = conversation.info_msg;
+        } else {
+            const char* text = calls.strerror != nullptr ? calls.strerror(handle, err) : nullptr;
+            result.message = text != nullptr ? text : std::string();
+        }
     }
     const int status = result.ok ? PAM_SUCCESS : (authenticated != PAM_SUCCESS ? authenticated : account);
     calls.end(handle, status);

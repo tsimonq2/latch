@@ -67,6 +67,8 @@ struct Client {
     bool failed = false;
     bool checking = false;
     bool caps_lock = false;
+    std::string fail_message;
+    std::string auth_message;
     wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool running = true;
@@ -232,6 +234,7 @@ bool commit_frame(Client& client, Output& output, int width, int height)
     paint.show_field = paint.focused;
     paint.typed = client.password.codepoints();
     paint.failed = client.failed;
+    paint.fail_message = client.fail_message;
     paint.checking = client.checking;
     paint.caps_lock = client.caps_lock;
     if (client.request.paint) {
@@ -403,18 +406,28 @@ void begin_auth(Client& client)
     }
     client.checking = true;
     client.failed = false;
+    client.fail_message.clear();
     SecretBuffer secret = std::move(client.password);
     client.password.wipe();
     repaint(client);
     if (client.auth_fd < 0) {
         client.auth_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     }
+    auto run_auth = [&client](std::string_view password) {
+        AuthReply reply;
+        if (client.request.authenticate) {
+            reply = client.request.authenticate(password);
+        }
+        return reply;
+    };
     if (client.auth_fd < 0) {
-        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        const auto reply = run_auth(secret.view());
         client.checking = false;
-        client.auth_ok.store(ok);
-        if (!ok) {
+        client.auth_ok.store(reply.ok);
+        client.auth_message = reply.message;
+        if (!reply.ok) {
             client.failed = true;
+            client.fail_message = reply.message;
             repaint(client);
             return;
         }
@@ -425,9 +438,13 @@ void begin_auth(Client& client)
         client.auth_thread.join();
     }
     client.auth_thread = std::thread([&client, secret = std::move(secret)]() mutable {
-        const bool ok = static_cast<bool>(client.request.authenticate) && client.request.authenticate(secret.view());
+        AuthReply reply;
+        if (client.request.authenticate) {
+            reply = client.request.authenticate(secret.view());
+        }
         secret.wipe();
-        client.auth_ok.store(ok);
+        client.auth_ok.store(reply.ok);
+        client.auth_message = reply.message;
         const uint64_t one = 1;
         if (client.auth_fd >= 0) {
             (void)write(client.auth_fd, &one, sizeof one);
@@ -462,6 +479,7 @@ void finish_auth(Client& client)
     client.checking = false;
     if (!client.auth_ok.load()) {
         client.failed = true;
+        client.fail_message = client.auth_message;
         repaint(client);
         return;
     }

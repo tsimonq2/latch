@@ -17,6 +17,8 @@ struct Script {
     int setcred_flags = -1;
     int end_status = -999;
     int prompt = PAM_PROMPT_ECHO_OFF;
+    const char* error_msg = nullptr;
+    const char* info_msg = nullptr;
     bool saw_password = false;
 };
 
@@ -37,10 +39,19 @@ int pam_start(const char*, const char*, const pam_conv* conv, pam_handle_t** han
         return script.start_rc;
     }
     *handle = reinterpret_cast<pam_handle_t*>(1);
-    pam_message message{script.prompt, "Password:"};
-    const pam_message* messages = &message;
+    pam_message prompt{script.prompt, "Password:"};
+    pam_message error{PAM_ERROR_MSG, script.error_msg != nullptr ? script.error_msg : ""};
+    pam_message info{PAM_TEXT_INFO, script.info_msg != nullptr ? script.info_msg : ""};
+    const pam_message* messages[3] = {&prompt, &error, &info};
+    int count = 1;
+    if (script.error_msg != nullptr) {
+        messages[count++] = &error;
+    }
+    if (script.info_msg != nullptr) {
+        messages[count++] = &info;
+    }
     pam_response* responses = nullptr;
-    const int conversed = conv->conv(1, &messages, &responses, conv->appdata_ptr);
+    const int conversed = conv->conv(count, messages, &responses, conv->appdata_ptr);
     if (conversed != PAM_SUCCESS) {
         return conversed;
     }
@@ -105,6 +116,19 @@ int main()
     const auto wrong = latch::authenticate_with(calls(), "latch", "secret", true);
     CHECK(!wrong.ok);
     CHECK(script.end_status == PAM_AUTH_ERR);
+    CHECK(wrong.message.find("secret") == std::string::npos);
+
+    script.error_msg = "Account locked";
+    const auto locked_out = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!locked_out.ok);
+    CHECK(locked_out.message == "Account locked");
+    script.error_msg = nullptr;
+
+    script.info_msg = "Password will expire";
+    const auto informed = latch::authenticate_with(calls(), "latch", "secret", true);
+    CHECK(!informed.ok);
+    CHECK(informed.message == "Password will expire");
+    script.info_msg = nullptr;
     script.auth_rc = PAM_SUCCESS;
 
     script.acct_rc = PAM_ACCT_EXPIRED;

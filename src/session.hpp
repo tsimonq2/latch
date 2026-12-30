@@ -21,13 +21,19 @@ struct PaintRequest {
     bool failed = false;
     bool checking = false;
     bool caps_lock = false;
+    std::string fail_message;
+};
+
+struct AuthReply {
+    bool ok = false;
+    std::string message;
 };
 
 struct SessionRequest {
     bool require_lock = false;
     // Write one newline here once the session is actually covered.
     int ready_fd = -1;
-    std::function<bool(std::string_view password)> authenticate;
+    std::function<AuthReply(std::string_view password)> authenticate;
     std::function<void(const PaintRequest& request, uint8_t* pixels, int stride)> paint;
     std::function<void()> on_ready;
     std::function<void()> on_unlock;

@@ -146,7 +146,10 @@ int main(int argc, char** argv)
         if (!result.ok && config.auth.fail_delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config.auth.fail_delay_ms));
         }
-        return result.ok;
+        latch::AuthReply reply;
+        reply.ok = result.ok;
+        reply.message = result.message;
+        return reply;
     };
     request.paint = [config](const latch::PaintRequest& frame, uint8_t* pixels, int stride) {
         auto painted = frame;

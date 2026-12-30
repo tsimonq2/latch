@@ -26,6 +26,8 @@ int main(int argc, char** argv)
     view.set_failed(true);
     CHECK(view.fail_label()->text() == QStringLiteral("Nope"));
     CHECK(view.password_field()->y() == field_y);
+    view.set_failed(true, "Account locked");
+    CHECK(view.fail_label()->text() == QStringLiteral("Account locked"));
     view.set_failed(false);
     CHECK(view.fail_label()->text().isEmpty());
     CHECK(view.password_field()->y() == field_y);
