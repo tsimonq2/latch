@@ -86,9 +86,14 @@ void test_control_lines()
     latch::Config config;
     latch::SessionDaemon daemon(config, login, [] {});
     CHECK(latch::control_reply(daemon, "status\n") == "OK unlocked\n");
-    CHECK(latch::control_reply(daemon, "lock") == "OK\n");
+    CHECK(latch::control_reply(daemon, "lock") == "WAIT\n");
+    CHECK(!daemon.covered());
     CHECK(daemon.spawns() == 1);
-    CHECK(latch::control_reply(daemon, "lock\n") == "OK\n");
+    CHECK(latch::control_reply(daemon, "lock\n") == "WAIT\n");
+    CHECK(daemon.spawns() == 1);
+    daemon.on_child_ready();
+    CHECK(daemon.covered());
+    CHECK(latch::control_reply(daemon, "lock") == "OK\n");
     CHECK(daemon.spawns() == 1);
     CHECK(latch::control_reply(daemon, "status") == "OK locked 0\n");
     CHECK(latch::control_reply(daemon, "nope") == "ERR unknown\n");
@@ -104,7 +109,9 @@ void test_child_exit_unlocks()
     latch::SessionDaemon daemon(config, login, [&] { ++spawned; }, [&] { return now; });
     daemon.on_lock_request();
     CHECK(daemon.locked());
+    CHECK(!daemon.covered());
     daemon.on_child_ready();
+    CHECK(daemon.covered());
     now += std::chrono::seconds(9);
     CHECK(latch::control_reply(daemon, "status\n") == "OK locked 9\n");
     daemon.on_child_exited();

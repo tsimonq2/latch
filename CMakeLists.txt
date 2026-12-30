@@ -176,6 +176,15 @@ set_tests_properties(cli_missing_config PROPERTIES
 add_test(NAME cli_bad_fd COMMAND latch --ready-fd 1)
 set_tests_properties(cli_bad_fd PROPERTIES WILL_FAIL TRUE)
 add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
+
+qt_add_executable(runtime_lock_test tests/runtime_lock_test.cpp src/runtime.cpp src/control.cpp)
+target_link_libraries(runtime_lock_test PRIVATE latch_daemon Qt6::Core Qt6::DBus)
+target_include_directories(runtime_lock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(runtime_lock_test PRIVATE
+    FAKE_LOCKER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_locker.sh")
+latch_warnings(runtime_lock_test)
+add_test(NAME runtime_lock COMMAND runtime_lock_test)
+set_tests_properties(runtime_lock PROPERTIES TIMEOUT 30)
 set_tests_properties(cli_config PROPERTIES
     PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")

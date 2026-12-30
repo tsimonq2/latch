@@ -211,8 +211,11 @@ std::string SessionDaemon::on_line(std::string_view line)
         line.remove_suffix(1);
     }
     if (line == "lock") {
+        if (saw_ready_) {
+            return "OK\n";
+        }
         on_lock_request();
-        return "OK\n";
+        return "WAIT\n";
     }
     if (line == "status") {
         if (locked_) {
@@ -243,6 +246,11 @@ int SessionDaemon::spawns() const
 bool SessionDaemon::locked() const
 {
     return locked_;
+}
+
+bool SessionDaemon::covered() const
+{
+    return saw_ready_;
 }
 
 bool SessionDaemon::release_pending() const

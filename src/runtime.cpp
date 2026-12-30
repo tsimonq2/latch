@@ -25,6 +25,9 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace latch {
 namespace {
@@ -95,6 +98,9 @@ public:
         ready_timer_.setSingleShot(true);
         ready_timer_.setInterval(4000);
         connect(&ready_timer_, &QTimer::timeout, this, [this] { daemon_.on_ready_timeout(); });
+        lock_wait_timer_.setSingleShot(true);
+        lock_wait_timer_.setInterval(kLockReadyTimeoutMs);
+        connect(&lock_wait_timer_, &QTimer::timeout, this, [this] { on_lock_wait_timeout(); });
     }
 
     bool listen()
@@ -172,9 +178,13 @@ private:
         int status = 0;
         const pid_t got = waitpid(child_pid_, &status, WNOHANG);
         if (got == child_pid_) {
+            const bool was_covered = daemon_.covered();
             child_pid_ = -1;
             pidfd_.reset();
             daemon_.on_child_exited();
+            if (!was_covered) {
+                finish_lock_clients("ERR lock failed\n");
+            }
             return false;
         }
         return kill(child_pid_, 0) == 0;
@@ -215,10 +225,77 @@ private:
         char buffer[256] = {};
         const ssize_t got = read(client, buffer, sizeof buffer - 1);
         if (got > 0) {
-            const auto reply = daemon_.on_line(std::string_view(buffer, static_cast<size_t>(got)));
-            (void)send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+            handle_client_line(client, std::string_view(buffer, static_cast<size_t>(got)));
+            return;
         }
         close(client);
+    }
+
+    void handle_client_line(int client, std::string_view line)
+    {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.remove_suffix(1);
+        }
+        if (line == "lock") {
+            handle_lock(client);
+            return;
+        }
+        const auto reply = daemon_.on_line(line);
+        send_reply(client, reply);
+        close(client);
+    }
+
+    void handle_lock(int client)
+    {
+        if (daemon_.covered() && child_alive()) {
+            send_reply(client, "OK\n");
+            close(client);
+            return;
+        }
+        pending_lock_clients_.push_back(client);
+        daemon_.on_lock_request();
+        if (child_pid_ <= 0 && !daemon_.covered()) {
+            finish_lock_clients("ERR lock failed\n");
+            return;
+        }
+        if (!lock_wait_timer_.isActive()) {
+            lock_wait_timer_.start();
+        }
+    }
+
+    void send_reply(int client, std::string_view reply)
+    {
+        std::size_t sent = 0;
+        while (sent < reply.size()) {
+            const ssize_t n = send(client, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+    }
+
+    void finish_lock_clients(std::string_view reply)
+    {
+        lock_wait_timer_.stop();
+        auto clients = std::move(pending_lock_clients_);
+        pending_lock_clients_.clear();
+        for (int fd : clients) {
+            send_reply(fd, reply);
+            close(fd);
+        }
+    }
+
+    void on_lock_wait_timeout()
+    {
+        if (daemon_.covered()) {
+            finish_lock_clients("OK\n");
+            return;
+        }
+        finish_lock_clients("ERR lock timed out\n");
     }
 
     void note_child_gone()
@@ -231,10 +308,14 @@ private:
         if (got == 0) {
             return;
         }
+        const bool was_covered = daemon_.covered();
         child_pid_ = -1;
         pidfd_.reset();
         ready_timer_.stop();
         daemon_.on_child_exited();
+        if (!was_covered) {
+            finish_lock_clients("ERR lock failed\n");
+        }
     }
 
     void watch_child(pid_t pid)
@@ -271,18 +352,21 @@ private:
             const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
             if (length <= 0 || static_cast<size_t>(length) >= sizeof exe - 1) {
                 daemon_.on_child_exited();
+                finish_lock_clients("ERR lock failed\n");
                 return;
             }
             exe[length] = '\0';
             program.assign(exe, static_cast<size_t>(length));
             if (program.find(" (deleted)") != std::string::npos) {
                 daemon_.on_child_exited();
+                finish_lock_clients("ERR lock failed\n");
                 return;
             }
         }
         int pipe_fd[2] = {-1, -1};
         if (pipe2(pipe_fd, O_CLOEXEC) != 0) {
             daemon_.on_child_exited();
+            finish_lock_clients("ERR lock failed\n");
             return;
         }
         const pid_t pid = fork();
@@ -290,6 +374,7 @@ private:
             close(pipe_fd[0]);
             close(pipe_fd[1]);
             daemon_.on_child_exited();
+            finish_lock_clients("ERR lock failed\n");
             return;
         }
         if (pid == 0) {
@@ -319,6 +404,7 @@ private:
             if (n == 1 && byte == '\n') {
                 daemon_.on_child_ready();
                 ready_timer_.stop();
+                finish_lock_clients("OK\n");
                 return;
             }
             note_child_gone();
@@ -328,6 +414,7 @@ private:
                 child_pid_ = -1;
                 pidfd_.reset();
                 daemon_.on_child_exited();
+                finish_lock_clients("ERR lock failed\n");
             }
         });
     }
@@ -341,8 +428,11 @@ private:
     UniqueFd pidfd_;
     QSocketNotifier* notifier_ = nullptr;
     QTimer ready_timer_;
+    QTimer lock_wait_timer_;
+    std::vector<int> pending_lock_clients_;
     pid_t child_pid_ = -1;
     bool already_ = false;
+    static constexpr int kLockReadyTimeoutMs = 5000;
 };
 
 } // namespace

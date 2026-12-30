@@ -42,6 +42,7 @@ public:
 
     int spawns() const;
     bool locked() const;
+    bool covered() const;
     bool release_pending() const;
 
 private:

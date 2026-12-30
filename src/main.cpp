@@ -124,7 +124,14 @@ int main(int argc, char** argv)
                         invocation.ready_fd >= 0;
     std::string reply;
     if (!forced && latch::ask_daemon("lock", reply)) {
-        return 0;
+        while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+            reply.pop_back();
+        }
+        if (reply == "OK") {
+            return 0;
+        }
+        std::cerr << "latch: " << reply << "\n";
+        return 1;
     }
 
     qputenv("QT_QPA_PLATFORM", "offscreen");

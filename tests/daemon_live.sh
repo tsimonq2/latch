@@ -33,7 +33,10 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 grep -q 'OK unlocked' /tmp/latch-status.out
-"$latch" lock
+if "$latch" lock; then
+    echo "lock succeeded before the screen was covered" >&2
+    exit 1
+fi
 sleep 0.4
 "$latch" status > /tmp/latch-status.out
 grep -q 'OK unlocked' /tmp/latch-status.out
