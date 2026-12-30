@@ -43,4 +43,4 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLATCH_WARNINGS_AS_ERRORS=ON
           cmake --build build -j"$(nproc)"
           ctest --test-dir build --output-on-failure
-          test "$(./build/latch --version)" = "0.0.1" || ./build/latch --version
+          test "$(./build/latch --version)" = "0.0.1"
