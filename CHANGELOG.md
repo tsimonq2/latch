@@ -4,18 +4,19 @@ All notable changes to latch are documented here.
 
 The format follows Keep a Changelog, and the version number follows Semantic Versioning.
 
-## [0.1.0] - unreleased
+## 0.0.1 - December 30, 2026
 
 ### Added
 
 - Wayland session locker using `ext-session-lock-v1`, Qt 6, and PAM.
+- XDG configuration with a system file as the fallback for a sparse user file.
+- Settings window, logind sleep/shutdown delay inhibitor, and a per-user daemon.
+- Manual pages `latch(1)` and `latch(5)`.
 
 ### Fixed
 
 - A new output is covered while the session is locked, and a removed output no longer keeps the password field hidden.
-- The daemon locks again after the screen is unlocked, and it does not treat a crashed locker as ready.
-- PAM fails closed when the current user cannot be resolved, and the password is wiped.
-- Buffer sizes that would overflow are rejected, and HiDPI buffer scale follows `wl_surface` version 3.
-- XDG configuration with a system file as the fallback for a sparse user file.
-- Settings window, logind sleep inhibit, and a per-user daemon.
-- Manual pages `latch(1)` and `latch(5)`.
+- The daemon locks again after the screen is unlocked, respawns a crashed locker, survives binary upgrades, and waits until the screen is covered before reporting success.
+- PAM fails closed when the current user cannot be resolved, unlocks when a password expires (`PAM_NEW_AUTHTOK_REQD`), surfaces PAM diagnostic errors, and keeps the password in an `mlock`-protected buffer.
+- Buffer sizes that would overflow are rejected, fractional scaling and HiDPI scale changes are supported, and lock surfaces reuse double-buffered shared memory without per-second allocations.
+- Lock screen layout renders centered without double-offsetting under Qt offscreen rendering.
