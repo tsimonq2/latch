@@ -13,6 +13,21 @@ struct AuthResult {
     std::string message;
 };
 
+inline bool valid_pam_service_name(std::string_view service)
+{
+    if (service.empty() || service == "." || service == "..") {
+        return false;
+    }
+    for (unsigned char c : service) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
+                        c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // PAM service `service`, as the current user. An empty password is refused
 // before PAM when reject_empty is set.
 AuthResult authenticate_user(const std::string& service, std::string_view password, bool reject_empty);

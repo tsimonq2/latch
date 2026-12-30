@@ -91,8 +91,33 @@ add_custom_command(
     DEPENDS ${LATCH_LOCK_XML}
     VERBATIM)
 
-set_source_files_properties(${LATCH_LOCK_CODE} PROPERTIES COMPILE_OPTIONS "-w")
-add_library(latch_session STATIC src/session.cpp ${LATCH_LOCK_CODE})
+set(LATCH_FRAC_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/fractional-scale-v1.xml)
+set(LATCH_FRAC_HEADER ${LATCH_PROTO_DIR}/fractional-scale-v1-client-protocol.h)
+set(LATCH_FRAC_CODE ${LATCH_PROTO_DIR}/fractional-scale-v1-protocol.c)
+add_custom_command(
+    OUTPUT ${LATCH_FRAC_HEADER} ${LATCH_FRAC_CODE}
+    COMMAND ${WAYLAND_SCANNER} client-header ${LATCH_FRAC_XML} ${LATCH_FRAC_HEADER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${LATCH_FRAC_XML} ${LATCH_FRAC_CODE}
+    DEPENDS ${LATCH_FRAC_XML}
+    VERBATIM)
+
+set(LATCH_VP_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/viewporter.xml)
+set(LATCH_VP_HEADER ${LATCH_PROTO_DIR}/viewporter-client-protocol.h)
+set(LATCH_VP_CODE ${LATCH_PROTO_DIR}/viewporter-protocol.c)
+add_custom_command(
+    OUTPUT ${LATCH_VP_HEADER} ${LATCH_VP_CODE}
+    COMMAND ${WAYLAND_SCANNER} client-header ${LATCH_VP_XML} ${LATCH_VP_HEADER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${LATCH_VP_XML} ${LATCH_VP_CODE}
+    DEPENDS ${LATCH_VP_XML}
+    VERBATIM)
+
+set_source_files_properties(${LATCH_LOCK_CODE} ${LATCH_FRAC_CODE} ${LATCH_VP_CODE}
+    PROPERTIES COMPILE_OPTIONS "-w")
+add_library(latch_session STATIC
+    src/session.cpp
+    ${LATCH_LOCK_HEADER} ${LATCH_LOCK_CODE}
+    ${LATCH_FRAC_HEADER} ${LATCH_FRAC_CODE}
+    ${LATCH_VP_HEADER} ${LATCH_VP_CODE})
 target_include_directories(latch_session PUBLIC ${LATCH_PROTO_DIR})
 target_link_libraries(latch_session PUBLIC latch_state PkgConfig::WAYLAND_CLIENT PkgConfig::XKBCOMMON)
 latch_warnings(latch_session)
