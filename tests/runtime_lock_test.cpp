@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -47,6 +48,9 @@ pid_t start_daemon(const std::filesystem::path& locker)
     if (pid != 0) {
         return pid;
     }
+    if (freopen("/dev/null", "w", stdout) == nullptr || freopen("/dev/null", "w", stderr) == nullptr) {
+        _exit(127);
+    }
     int argc = 1;
     char arg0[] = "runtime_lock_test";
     char* argv[] = {arg0, nullptr};
@@ -71,6 +75,10 @@ void stop_daemon(pid_t pid)
         kill(pid, SIGKILL);
         int status = 0;
         waitpid(pid, &status, 0);
+    }
+    // Fake lockers outlive the daemon; do not leave them holding the test pipes.
+    if (FILE* pipe = popen("pkill -f '/src/tests/fake_locker.sh' || pkill -f 'tests/fake_locker.sh' || true", "r")) {
+        pclose(pipe);
     }
 }
 
