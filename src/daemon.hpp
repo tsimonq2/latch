@@ -38,6 +38,9 @@ public:
     // Crash while the session is still locked. Returns true when a replacement
     // locker should be spawned. Never marks the session unlocked.
     bool on_child_crashed();
+    // A replacement could not be started. Keep the session locked so recovery
+    // can retry.
+    void on_spawn_failed();
     void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();

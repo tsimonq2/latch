@@ -103,6 +103,9 @@ public:
         lock_wait_timer_.setSingleShot(true);
         lock_wait_timer_.setInterval(kLockReadyTimeoutMs);
         connect(&lock_wait_timer_, &QTimer::timeout, this, [this] { on_lock_wait_timeout(); });
+        child_ready_timer_.setSingleShot(true);
+        child_ready_timer_.setInterval(kLockReadyTimeoutMs);
+        connect(&child_ready_timer_, &QTimer::timeout, this, [this] { on_child_ready_timeout(); });
     }
 
     bool listen()
@@ -181,7 +184,7 @@ private:
         const pid_t got = waitpid(child_pid_, &status, WNOHANG);
         if (got == child_pid_) {
             note_child_status(status);
-            return false;
+            return child_pid_ > 0;
         }
         return kill(child_pid_, 0) == 0;
     }
@@ -307,25 +310,102 @@ private:
         note_child_status(status);
     }
 
+    void retire_ready()
+    {
+        if (ready_note_ != nullptr) {
+            ready_note_->setEnabled(false);
+            ready_note_->deleteLater();
+            ready_note_ = nullptr;
+        }
+        ready_fd_.reset();
+    }
+
+    bool take_ready_byte()
+    {
+        if (!ready_fd_) {
+            return false;
+        }
+        char byte = 0;
+        const ssize_t n = read(ready_fd_.get(), &byte, 1);
+        if (n == 1 && byte == '\n') {
+            daemon_.on_child_ready();
+            recovering_ = false;
+            child_ready_timer_.stop();
+            finish_lock_clients("OK\n");
+            return true;
+        }
+        return false;
+    }
+
+    void start_recovery_watch()
+    {
+        if (recovering_ && child_pid_ > 0 && !daemon_.covered()) {
+            child_ready_timer_.start();
+        }
+    }
+
+    void retry_recovery()
+    {
+        if (!recovering_ || child_pid_ > 0 || !daemon_.locked()) {
+            return;
+        }
+        daemon_.on_lock_request();
+        start_recovery_watch();
+    }
+
+    void fail_spawn()
+    {
+        child_ready_timer_.stop();
+        retire_ready();
+        if (recovering_) {
+            daemon_.on_spawn_failed();
+            if (daemon_.on_child_crashed()) {
+                QTimer::singleShot(200, this, [this] { retry_recovery(); });
+            }
+            return;
+        }
+        daemon_.on_child_exited();
+        finish_lock_clients("ERR lock failed\n");
+    }
+
+    void on_child_ready_timeout()
+    {
+        if (!recovering_ || daemon_.covered() || child_pid_ <= 0) {
+            return;
+        }
+        kill(child_pid_, SIGTERM);
+        QTimer::singleShot(200, this, [this] {
+            if (recovering_ && !daemon_.covered() && child_pid_ > 0) {
+                kill(child_pid_, SIGKILL);
+            }
+        });
+    }
+
     void note_child_status(int status)
     {
+        (void)take_ready_byte();
+        retire_ready();
         const bool was_covered = daemon_.covered();
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         child_pid_ = -1;
         pidfd_.reset();
         ready_timer_.stop();
+        child_ready_timer_.stop();
         if (unlocked) {
+            recovering_ = false;
             daemon_.on_child_exited();
             return;
         }
-        if (was_covered && daemon_.on_child_crashed()) {
-            daemon_.on_lock_request();
+        if (was_covered || recovering_) {
+            recovering_ = true;
+            if (daemon_.on_child_crashed()) {
+                daemon_.on_lock_request();
+                start_recovery_watch();
+            }
             return;
         }
-        if (!was_covered) {
-            daemon_.on_child_exited();
-            finish_lock_clients("ERR lock failed\n");
-        }
+        daemon_.on_child_exited();
+        finish_lock_clients("ERR lock failed\n");
     }
 
     void watch_child(pid_t pid)
@@ -356,44 +436,40 @@ private:
 
     void spawn()
     {
+        retire_ready();
         std::string program = program_.string();
         if (program.empty() || program == "/proc/self/exe") {
             char exe[4096] = {};
             const ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
             if (length <= 0 || static_cast<size_t>(length) >= sizeof exe - 1) {
-                daemon_.on_child_exited();
-                finish_lock_clients("ERR lock failed\n");
+                fail_spawn();
                 return;
             }
             exe[length] = '\0';
             program = usable_exe_path(std::string(exe, static_cast<size_t>(length)));
             if (program.empty()) {
                 std::cerr << "latch: cannot spawn locker after upgrade; executable is missing\n";
-                daemon_.on_child_exited();
-                finish_lock_clients("ERR lock failed\n");
+                fail_spawn();
                 return;
             }
         } else {
             program = usable_exe_path(std::move(program));
             if (program.empty()) {
                 std::cerr << "latch: locker executable is missing or not executable\n";
-                daemon_.on_child_exited();
-                finish_lock_clients("ERR lock failed\n");
+                fail_spawn();
                 return;
             }
         }
         int pipe_fd[2] = {-1, -1};
-        if (pipe2(pipe_fd, O_CLOEXEC) != 0) {
-            daemon_.on_child_exited();
-            finish_lock_clients("ERR lock failed\n");
+        if (pipe2(pipe_fd, O_CLOEXEC | O_NONBLOCK) != 0) {
+            fail_spawn();
             return;
         }
         const pid_t pid = fork();
         if (pid < 0) {
             close(pipe_fd[0]);
             close(pipe_fd[1]);
-            daemon_.on_child_exited();
-            finish_lock_clients("ERR lock failed\n");
+            fail_spawn();
             return;
         }
         if (pid == 0) {
@@ -405,6 +481,10 @@ private:
             } else if (fcntl(3, F_SETFD, 0) != 0) {
                 _exit(127);
             }
+            const int flags = fcntl(3, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)fcntl(3, F_SETFL, flags & ~O_NONBLOCK);
+            }
             if (pipe_fd[0] != 3) {
                 close(pipe_fd[0]);
             }
@@ -413,29 +493,35 @@ private:
         }
         close(pipe_fd[1]);
         watch_child(pid);
-        auto* ready = new QSocketNotifier(pipe_fd[0], QSocketNotifier::Read, this);
-        connect(ready, &QSocketNotifier::activated, this, [this, ready] {
-            char byte = 0;
-            const ssize_t n = read(ready->socket(), &byte, 1);
-            close(ready->socket());
-            ready->setEnabled(false);
-            ready->deleteLater();
-            if (n == 1 && byte == '\n') {
-                daemon_.on_child_ready();
-                ready_timer_.stop();
-                finish_lock_clients("OK\n");
+        ready_fd_.reset(pipe_fd[0]);
+        ready_note_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);
+        connect(ready_note_, &QSocketNotifier::activated, this, [this] {
+            if (!ready_fd_) {
                 return;
             }
+            char byte = 0;
+            const ssize_t n = read(ready_fd_.get(), &byte, 1);
+            if (n == 1 && byte == '\n') {
+                daemon_.on_child_ready();
+                recovering_ = false;
+                ready_timer_.stop();
+                child_ready_timer_.stop();
+                finish_lock_clients("OK\n");
+                retire_ready();
+                return;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return;
+            }
+            const pid_t dying = child_pid_;
             note_child_gone();
-            if (child_pid_ > 0) {
+            if (dying > 0 && child_pid_ == dying) {
                 int status = 0;
-                waitpid(child_pid_, &status, 0);
+                waitpid(dying, &status, 0);
                 note_child_status(status);
-                if (!daemon_.covered()) {
-                    finish_lock_clients("ERR lock failed\n");
-                }
             }
         });
+        start_recovery_watch();
     }
 
     SystemLogin1& login_;
@@ -446,11 +532,15 @@ private:
     UniqueFd listen_fd_;
     UniqueFd pidfd_;
     QSocketNotifier* notifier_ = nullptr;
+    QSocketNotifier* ready_note_ = nullptr;
+    UniqueFd ready_fd_;
     QTimer ready_timer_;
     QTimer lock_wait_timer_;
+    QTimer child_ready_timer_;
     std::vector<int> pending_lock_clients_;
     pid_t child_pid_ = -1;
     bool already_ = false;
+    bool recovering_ = false;
     static constexpr int kLockReadyTimeoutMs = 5000;
 };
 

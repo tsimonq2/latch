@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -42,11 +43,37 @@ bool wait_for_socket(const std::filesystem::path& sock)
     return false;
 }
 
+int read_count(const std::filesystem::path& path)
+{
+    std::ifstream in(path);
+    int count = 0;
+    in >> count;
+    return count;
+}
+
+bool wait_for_count(const std::filesystem::path& path, int want, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (read_count(path) >= want) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return read_count(path) >= want;
+}
+
 pid_t start_daemon(const std::filesystem::path& locker)
 {
     const pid_t pid = fork();
     if (pid != 0) {
+        if (pid > 0) {
+            (void)setpgid(pid, pid);
+        }
         return pid;
+    }
+    if (setpgid(0, 0) != 0) {
+        _exit(127);
     }
     if (freopen("/dev/null", "w", stdout) == nullptr || freopen("/dev/null", "w", stderr) == nullptr) {
         _exit(127);
@@ -63,22 +90,25 @@ pid_t start_daemon(const std::filesystem::path& locker)
 void stop_daemon(pid_t pid)
 {
     if (pid > 0) {
+        kill(-pid, SIGTERM);
         kill(pid, SIGTERM);
+        bool reaped = false;
         for (int i = 0; i < 20; ++i) {
             int status = 0;
             const pid_t got = waitpid(pid, &status, WNOHANG);
             if (got == pid) {
-                return;
+                reaped = true;
+                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        kill(pid, SIGKILL);
-        int status = 0;
-        waitpid(pid, &status, 0);
-    }
-    // Fake lockers outlive the daemon; do not leave them holding the test pipes.
-    if (FILE* pipe = popen("pkill -f '/src/tests/fake_locker.sh' || pkill -f 'tests/fake_locker.sh' || true", "r")) {
-        pclose(pipe);
+        if (!reaped) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            int status = 0;
+            waitpid(pid, &status, 0);
+        }
+        kill(-pid, SIGKILL);
     }
 }
 
@@ -113,18 +143,12 @@ void run_case(const char* mode, const std::string& expect, bool expect_ok)
     std::filesystem::remove_all(dir, ec);
 }
 
-} // namespace
-
-int main(int, char**)
+void run_recovery_case(const char* mode, int want_spawns, std::chrono::milliseconds wait)
 {
-    run_case("ready", "OK\n", true);
-    run_case("exit", "ERR lock failed\n", false);
-    run_case("hang", "ERR lock timed out\n", false);
-
     const auto dir = make_runtime_dir();
     CHECK(!dir.empty());
     setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
-    setenv("FAKE_LOCKER_MODE", "crash", 1);
+    setenv("FAKE_LOCKER_MODE", mode, 1);
     const auto count_file = dir / "spawns";
     setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
     const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
@@ -133,14 +157,26 @@ int main(int, char**)
     std::string reply;
     CHECK(latch::ask_daemon("lock", reply));
     CHECK(reply == "OK\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(wait_for_count(count_file, want_spawns, wait));
+    CHECK(read_count(count_file) >= want_spawns);
     std::string status;
     CHECK(latch::ask_daemon("status", status));
     CHECK(status.rfind("OK locked", 0) == 0);
-    CHECK(std::filesystem::exists(count_file));
     stop_daemon(daemon);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+} // namespace
+
+int main(int, char**)
+{
+    run_case("ready", "OK\n", true);
+    run_case("exit", "ERR lock failed\n", false);
+    run_case("hang", "ERR lock timed out\n", false);
+    run_recovery_case("crash", 2, std::chrono::milliseconds(1500));
+    run_recovery_case("crash-fail", 3, std::chrono::milliseconds(1500));
+    run_recovery_case("hang-replace", 3, std::chrono::milliseconds(8000));
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

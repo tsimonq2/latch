@@ -170,6 +170,11 @@ void SessionDaemon::on_child_exited()
     }
 }
 
+void SessionDaemon::on_spawn_failed()
+{
+    awaiting_ready_ = false;
+}
+
 bool SessionDaemon::on_child_crashed()
 {
     if (!locked_ && !saw_ready_) {
