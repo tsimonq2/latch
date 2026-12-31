@@ -157,15 +157,22 @@ int main(int argc, char** argv)
         }
     }
 
-    if (!forced && latch::ask_daemon("lock", reply)) {
-        while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
-            reply.pop_back();
+    bool require_lock = invocation.require_lock;
+    if (!forced && latch::control_socket_present()) {
+        if (latch::ask_daemon("lock", reply)) {
+            while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+                reply.pop_back();
+            }
+            if (reply == "OK") {
+                return 0;
+            }
+            std::cerr << "latch: " << reply << "\n";
+        } else {
+            std::cerr << "latch: daemon did not answer the lock request\n";
         }
-        if (reply == "OK") {
-            return 0;
-        }
-        std::cerr << "latch: " << reply << "\n";
-        return 1;
+        // The daemon did not cover the screen. Try a direct lock, and refuse
+        // to report success if another locker already holds the session.
+        require_lock = true;
     }
 
     if (!latch::pam_service_present(loaded->config.auth.pam_service)) {
@@ -188,7 +195,7 @@ int main(int argc, char** argv)
     const latch::Config config = loaded->config;
     latch::SystemLogin1 login;
     latch::SessionRequest request;
-    request.require_lock = invocation.require_lock;
+    request.require_lock = require_lock;
     request.ready_fd = invocation.ready_fd;
     request.unlock_fd = invocation.unlock_fd;
     request.authenticate = [config](std::string_view password) {

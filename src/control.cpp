@@ -2,8 +2,12 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -30,7 +34,46 @@ bool peer_is_us(int fd)
     return cred.uid == geteuid();
 }
 
+int remaining_ms(std::chrono::steady_clock::time_point deadline)
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+        return 0;
+    }
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+}
+
+bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline)
+{
+    while (true) {
+        const int left = remaining_ms(deadline);
+        if (left <= 0) {
+            return false;
+        }
+        pollfd wait{};
+        wait.fd = fd;
+        wait.events = events;
+        const int ready = poll(&wait, 1, left);
+        if (ready > 0) {
+            return (wait.revents & (events | POLLERR | POLLHUP)) != 0;
+        }
+        if (ready == 0) {
+            return false;
+        }
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+}
+
 } // namespace
+
+bool control_socket_present()
+{
+    const auto path = socket_path();
+    std::error_code ec;
+    return !path.empty() && std::filesystem::exists(path, ec);
+}
 
 bool ask_daemon(const std::string& command, std::string& reply)
 {
@@ -38,7 +81,9 @@ bool ask_daemon(const std::string& command, std::string& reply)
     if (path.empty()) {
         return false;
     }
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int timeout_ms = command == "lock" ? 8000 : 2000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return false;
     }
@@ -50,23 +95,61 @@ bool ask_daemon(const std::string& command, std::string& reply)
         return false;
     }
     std::memcpy(address.sun_path, text.data(), text.size() + 1);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 || !peer_is_us(fd)) {
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+        if (errno != EINPROGRESS || !wait_fd(fd, POLLOUT, deadline)) {
+            close(fd);
+            return false;
+        }
+        int err = 0;
+        socklen_t len = sizeof err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+            close(fd);
+            return false;
+        }
+    }
+    if (!peer_is_us(fd)) {
         close(fd);
         return false;
     }
     const auto line = command + "\n";
-    if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) < 0) {
+    std::size_t sent = 0;
+    while (sent < line.size()) {
+        const ssize_t n = send(fd, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(fd, POLLOUT, deadline)) {
+            continue;
+        }
         close(fd);
         return false;
     }
-    char buffer[256] = {};
-    const ssize_t got = read(fd, buffer, sizeof buffer - 1);
-    close(fd);
-    if (got <= 0) {
-        return false;
+    reply.clear();
+    while (reply.find('\n') == std::string::npos) {
+        if (!wait_fd(fd, POLLIN, deadline)) {
+            close(fd);
+            return false;
+        }
+        char buffer[256] = {};
+        const ssize_t got = read(fd, buffer, sizeof buffer);
+        if (got > 0) {
+            reply.append(buffer, static_cast<size_t>(got));
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        }
+        break;
     }
-    reply.assign(buffer, static_cast<size_t>(got));
-    return true;
+    close(fd);
+    return !reply.empty();
 }
 
 } // namespace latch
