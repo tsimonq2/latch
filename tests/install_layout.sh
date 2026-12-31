@@ -65,6 +65,19 @@ need "$other_stage$other/bin/latch"
 need "$other_stage$other_sysconf/pam.d/latch"
 need "$other_stage$other_sysconf/xdg/latch/config.yaml"
 need "$other_stage$other_sysconf/xdg/autostart/io.github.tsimonq2.latch.desktop"
+case $unitdir in
+    /*) other_unit=$other_stage$other/lib/systemd/user ;;
+    *) other_unit=$other_stage$other/$unitdir ;;
+esac
+need "$other_unit/latch.service"
+other_exec=$(grep '^ExecStart=' "$other_unit/latch.service")
+case $other_exec in
+    "ExecStart=$other/bin/latch daemon") ;;
+    *)
+        echo "ExecStart did not follow --prefix $other: $other_exec" >&2
+        exit 1
+        ;;
+esac
 if [ -e "$other_stage$sysconf/pam.d/latch" ] && [ "$other_sysconf" != "$sysconf" ]; then
     echo "PAM file stayed at the configure prefix after --prefix $other" >&2
     exit 1

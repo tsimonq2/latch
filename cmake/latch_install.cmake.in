@@ -31,3 +31,32 @@ file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/latch-autostart.desktop"
 set(_autostart_dir "$ENV{DESTDIR}${_latch_sysconf}/xdg/autostart")
 file(RENAME "${_autostart_dir}/latch-autostart.desktop"
      "${_autostart_dir}/io.github.tsimonq2.latch.desktop")
+
+set(_latch_bindir "@CMAKE_INSTALL_BINDIR@")
+if(IS_ABSOLUTE "${_latch_bindir}")
+    set(_latch_bindir_full "${_latch_bindir}")
+else()
+    set(_latch_bindir_full "${_latch_prefix}/${_latch_bindir}")
+endif()
+
+set(_latch_unitdir "@LATCH_SYSTEMD_USER_UNIT_DIR@")
+set(_latch_configure_prefix "@CMAKE_INSTALL_PREFIX@")
+if(NOT _latch_configure_prefix STREQUAL "/" AND _latch_configure_prefix MATCHES "/$")
+    string(REGEX REPLACE "/+$" "" _latch_configure_prefix "${_latch_configure_prefix}")
+endif()
+if(IS_ABSOLUTE "${_latch_unitdir}")
+    if(NOT _latch_prefix STREQUAL _latch_configure_prefix)
+        set(_latch_unitdir "${_latch_prefix}/lib/systemd/user")
+    endif()
+else()
+    set(_latch_unitdir "${_latch_prefix}/${_latch_unitdir}")
+endif()
+
+set(_unit_dir "$ENV{DESTDIR}${_latch_unitdir}")
+file(MAKE_DIRECTORY "${_unit_dir}")
+file(READ "@CMAKE_CURRENT_SOURCE_DIR@/data/latch.service.in" _unit)
+set(_bindir_token "@")
+string(APPEND _bindir_token "LATCH_BINDIR@")
+string(REPLACE "${_bindir_token}" "${_latch_bindir_full}" _unit "${_unit}")
+file(WRITE "${_unit_dir}/latch.service" "${_unit}")
+
