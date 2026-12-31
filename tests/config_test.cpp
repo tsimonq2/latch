@@ -138,6 +138,17 @@ void test_errors(const fs::path& root)
     const auto bad_version = latch::load_config(only);
     CHECK(!bad_version.has_value());
 
+    write_file(file, "version: 1\nauth:\n  fail_delay_ms: 10000\n");
+    const auto delay_ok = latch::load_config(only);
+    CHECK(delay_ok.has_value());
+    CHECK(delay_ok->config.auth.fail_delay_ms == 10000);
+    write_file(file, "version: 1\nauth:\n  fail_delay_ms: 10001\n");
+    const auto delay_high = latch::load_config(only);
+    CHECK(!delay_high.has_value());
+    write_file(file, "version: 1\nauth:\n  fail_delay_ms: 2147483647\n");
+    const auto delay_max = latch::load_config(only);
+    CHECK(!delay_max.has_value());
+
     write_file(file, "version: 1\nauth:\n  pam_service: \"../nope\"\n");
     const auto bad_pam = latch::load_config(only);
     CHECK(!bad_pam.has_value());

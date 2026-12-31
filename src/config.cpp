@@ -146,6 +146,9 @@ std::expected<void, std::string> take_int(const YAML::Node& map,
     if (*value < 0) {
         return std::unexpected(origin_key + " must not be negative");
     }
+    if (origin_key == "auth.fail_delay_ms" && *value > 10000) {
+        return std::unexpected("auth.fail_delay_ms must be at most 10000");
+    }
     dest = *value;
     origin[origin_key] = who;
     return {};

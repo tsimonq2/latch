@@ -193,6 +193,9 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
     if (!valid_pam_service_name(desired_.auth.pam_service)) {
         return std::unexpected("auth.pam_service is not a valid PAM service name");
     }
+    if (desired_.auth.fail_delay_ms < 0 || desired_.auth.fail_delay_ms > 10000) {
+        return std::unexpected("auth.fail_delay_ms must be between 0 and 10000");
+    }
     const auto yaml = sparse_overrides(desired_, baseline_);
     if (!yaml) {
         return std::unexpected(yaml.error());
