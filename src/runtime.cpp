@@ -132,13 +132,13 @@ public:
         if (dir.empty() || !prepare_directory(dir, dirfd_)) {
             return false;
         }
-        if (!save_snapshot()) {
-            return false;
-        }
         const auto lock_path = dir / "daemon.lock";
         lock_fd_.reset(open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
         if (!lock_fd_ || flock(lock_fd_.get(), LOCK_EX | LOCK_NB) != 0) {
             already_ = static_cast<bool>(lock_fd_);
+            return false;
+        }
+        if (!save_snapshot()) {
             return false;
         }
         const auto path = socket_path();

@@ -448,6 +448,32 @@ int main(int, char**)
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+    {
+        // A second daemon exits without replacing the running one's snapshot.
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        latch::Config running;
+        running.ui.prompt = "Running daemon";
+        const pid_t first = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), {}, running);
+        CHECK(first > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        latch::Config other;
+        other.ui.prompt = "Second daemon";
+        const pid_t second = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), {}, other);
+        CHECK(second > 0);
+        int status = 0;
+        CHECK(waitpid(second, &status, 0) == second);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        std::ifstream in(dir / "latch" / "validated.yaml");
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        CHECK(text.find("Running daemon") != std::string::npos);
+        CHECK(text.find("Second daemon") == std::string::npos);
+        stop_daemon(first);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;
