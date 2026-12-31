@@ -183,6 +183,17 @@ void test_errors(const fs::path& root)
     CHECK(xdg.config_dirs[0] == "/etc/xdg");
 }
 
+void test_ineffective_keys(const fs::path& root)
+{
+    latch::LoadRequest request;
+    request.only_file = root / "ineffective.yaml";
+    write_file(*request.only_file, "version: 1\nidle:\n  timeout_sec: 300\nui:\n  intro: false\n  prompt: Hi\n");
+    const auto loaded = latch::load_config(request);
+    CHECK(loaded.has_value());
+    CHECK((latch::ineffective_keys(loaded->config) == std::vector<std::string>{"idle.timeout_sec", "ui.intro"}));
+    CHECK(latch::ineffective_keys({}).empty());
+}
+
 void test_fallback(const fs::path& root)
 {
     latch::LoadRequest request;
@@ -229,6 +240,7 @@ int main()
     test_outputs_and_sparse(root);
     test_errors(root);
     test_fallback(root);
+    test_ineffective_keys(root);
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

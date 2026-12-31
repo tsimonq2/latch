@@ -858,6 +858,23 @@ std::expected<void, std::string> write_config_snapshot(const Config& config, con
     return {};
 }
 
+std::vector<std::string> ineffective_keys(const Config& config)
+{
+    const Config defaults;
+    std::vector<std::string> keys;
+    const auto check = [&keys](const char* key, bool changed) {
+        if (changed) {
+            keys.emplace_back(key);
+        }
+    };
+    check("idle.timeout_sec", config.idle.timeout_sec != defaults.idle.timeout_sec);
+    check("dbus.claim_screensaver", config.dbus.claim_screensaver != defaults.dbus.claim_screensaver);
+    check("ui.reveal", config.ui.reveal != defaults.ui.reveal);
+    check("ui.intro", config.ui.intro != defaults.ui.intro);
+    check("ui.cursor_hide_ms", config.ui.cursor_hide_ms != defaults.ui.cursor_hide_ms);
+    return keys;
+}
+
 std::string print_config(const Loaded& loaded, bool show_origin)
 {
     const Config& c = loaded.config;

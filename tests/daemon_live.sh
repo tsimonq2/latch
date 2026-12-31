@@ -67,6 +67,9 @@ if ! XDG_CONFIG_DIRS="$dir/system" "$latch" --print-config 2>"$dir/print.err" | 
     exit 1
 fi
 grep -q 'using the system configuration' "$dir/print.err"
+printf 'version: 1\nidle:\n  timeout_sec: 300\n' > "$dir/idle.yaml"
+"$latch" --config "$dir/idle.yaml" --print-config 2>"$dir/idle.err" >/dev/null
+grep -q 'idle.timeout_sec is set, but' "$dir/idle.err"
 set +e
 "$latch" --config "$dir/missing.yaml" lock
 explicit_rc=$?

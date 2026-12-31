@@ -115,6 +115,10 @@ std::expected<void, std::string> write_config_snapshot(const Config& config, con
 
 std::string print_config(const Loaded& loaded, bool show_origin);
 
+// Keys that a file changes from the default although latch does not act on
+// them.
+std::vector<std::string> ineffective_keys(const Config& config);
+
 ResolvedOutput resolve_output(const Config& config, std::string_view output_name, bool keyboard_focused);
 
 const char* origin_name(Origin origin);

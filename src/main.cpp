@@ -43,6 +43,13 @@ void print_help()
               << "latch --help\n";
 }
 
+void warn_ineffective(const latch::Config& config)
+{
+    for (const auto& key : latch::ineffective_keys(config)) {
+        std::cerr << "latch: " << key << " is set, but this version of latch does not act on it\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -94,6 +101,10 @@ int main(int argc, char** argv)
             std::cerr << "latch: " << problem << "\n";
         }
     }
+    // The daemon already warned about the settings it hands to its locker.
+    if (invocation.unlock_fd < 0) {
+        warn_ineffective(loaded->config);
+    }
     if (invocation.print_config) {
         std::cout << latch::print_config(*loaded, invocation.show_origin);
         return 0;
@@ -140,6 +151,7 @@ int main(int argc, char** argv)
             if (!again) {
                 return std::unexpected(again.error());
             }
+            warn_ineffective(again->config);
             if (!invocation.pam_service.empty()) {
                 again->config.auth.pam_service = invocation.pam_service;
             }
