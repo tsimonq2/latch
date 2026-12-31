@@ -397,7 +397,7 @@ std::filesystem::path make_runtime()
     return path;
 }
 
-void test_round_trip(bool immediate)
+void test_round_trip(bool immediate, bool expiry_notice = false)
 {
     const auto runtime = make_runtime();
     Mock mock;
@@ -408,8 +408,12 @@ void test_round_trip(bool immediate)
     CHECK(pipe(ready_pipe) == 0);
     latch::SessionRequest request;
     request.ready_fd = ready_pipe[1];
-    request.authenticate = [](std::string_view password) {
-        return latch::AuthReply{password == "secret", {}};
+    request.authenticate = [expiry_notice](std::string_view password) {
+        latch::AuthReply reply{password == "secret", {}};
+        if (reply.ok && expiry_notice) {
+            reply.message = "password expired, change it after unlocking";
+        }
+        return reply;
     };
     request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
         for (int y = 0; y < paint.height; ++y) {
@@ -468,6 +472,7 @@ int main()
 {
     test_round_trip(false);
     test_round_trip(true);
+    test_round_trip(false, true);
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

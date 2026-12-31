@@ -216,7 +216,7 @@ void LockView::relayout()
     const int x = std::max(0, (width - column_width) / 2);
     int y = static_cast<int>(height * 0.46) - (clock_px + 8 + date_px + 36 + field_h + 8 + 20) / 2;
     y = std::max(24, y);
-    const int max_fail = std::max(20, height - y - field_y - field_h - 8 - 24);
+    const int max_fail = std::max(20, height - y - field_y - field_h - 8 - 42);
     fail_h = std::min(fail_h, max_fail);
     const int column_height = field_y + field_h + 8 + fail_h;
     column_->setGeometry(x, y, column_width, column_height);

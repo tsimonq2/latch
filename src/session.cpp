@@ -73,6 +73,8 @@ struct Client {
     wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool notice_unlock = false;
+    int frame_pending = 0;
+    std::vector<wl_callback*> frame_callbacks;
     bool running = true;
     bool needs_unlock_sync = false;
     bool saw_finished = false;
@@ -464,21 +466,37 @@ void begin_auth(Client& client)
 
 void on_frame_done(void* data, wl_callback* callback, uint32_t)
 {
-    auto* left = static_cast<int*>(data);
-    if (*left > 0) {
-        --*left;
+    auto* client = static_cast<Client*>(data);
+    if (client->frame_pending > 0) {
+        --client->frame_pending;
+    }
+    for (auto& slot : client->frame_callbacks) {
+        if (slot == callback) {
+            slot = nullptr;
+        }
     }
     wl_callback_destroy(callback);
 }
 
 const wl_callback_listener kFrameListener{on_frame_done};
 
+void drop_frame_callbacks(Client& client)
+{
+    for (wl_callback* callback : client.frame_callbacks) {
+        if (callback != nullptr) {
+            wl_callback_destroy(callback);
+        }
+    }
+    client.frame_callbacks.clear();
+    client.frame_pending = 0;
+}
+
 void wait_for_present(Client& client)
 {
     if (client.display == nullptr) {
         return;
     }
-    int pending = 0;
+    drop_frame_callbacks(client);
     for (auto& output : client.outputs) {
         if (output.surface == nullptr) {
             continue;
@@ -487,16 +505,18 @@ void wait_for_present(Client& client)
         if (callback == nullptr) {
             continue;
         }
-        wl_callback_add_listener(callback, &kFrameListener, &pending);
-        ++pending;
+        wl_callback_add_listener(callback, &kFrameListener, &client);
+        client.frame_callbacks.push_back(callback);
+        ++client.frame_pending;
         wl_surface_commit(output.surface);
     }
-    if (pending == 0) {
+    if (client.frame_pending == 0) {
+        drop_frame_callbacks(client);
         return;
     }
     wl_display_flush(client.display);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-    while (pending > 0 && client.running) {
+    while (client.frame_pending > 0 && client.running) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             break;
@@ -516,6 +536,7 @@ void wait_for_present(Client& client)
             break;
         }
     }
+    drop_frame_callbacks(client);
 }
 
 void unlock_now(Client& client)
@@ -644,7 +665,7 @@ void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t
 {
     auto* client = static_cast<Client*>(data);
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED || client->key_state == nullptr || !client->machine.saw_locked() ||
-        client->checking) {
+        client->checking || client->notice_unlock) {
         return;
     }
     const xkb_keysym_t sym = xkb_state_key_get_one_sym(client->key_state, key + 8);
