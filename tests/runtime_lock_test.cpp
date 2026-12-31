@@ -70,6 +70,20 @@ bool wait_for_count(const std::filesystem::path& path, int want, std::chrono::mi
     return read_count(path) >= want;
 }
 
+bool wait_for_status(const std::string& prefix, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    std::string reply;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (latch::ask_daemon("status", reply) && reply.rfind(prefix, 0) == 0) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::fprintf(stderr, "wanted status %s, last reply %s", prefix.c_str(), reply.c_str());
+    return false;
+}
+
 pid_t start_daemon(const std::filesystem::path& locker, const std::filesystem::path& config_file = {},
                    latch::Config config = {})
 {
@@ -174,9 +188,8 @@ void run_recovery_case(const char* mode, int want_spawns, std::chrono::milliseco
     CHECK(reply == "OK\n");
     CHECK(wait_for_count(count_file, want_spawns, wait));
     CHECK(read_count(count_file) >= want_spawns);
-    std::string status;
-    CHECK(latch::ask_daemon("status", status));
-    CHECK(status.rfind("OK locked", 0) == 0);
+    // The fake locker counts itself before it reports ready.
+    CHECK(wait_for_status("OK locked", std::chrono::milliseconds(1000)));
     stop_daemon(daemon);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -259,20 +272,6 @@ void run_retry_chain_case()
     stop_daemon(daemon);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
-}
-
-bool wait_for_status(const std::string& prefix, std::chrono::milliseconds limit)
-{
-    const auto deadline = std::chrono::steady_clock::now() + limit;
-    std::string reply;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (latch::ask_daemon("status", reply) && reply.rfind(prefix, 0) == 0) {
-            return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    std::fprintf(stderr, "wanted status %s, last reply %s", prefix.c_str(), reply.c_str());
-    return false;
 }
 
 // A locker can release the screen and stay alive until a PAM check returns.
