@@ -124,6 +124,7 @@ void run_case(const char* mode, const std::string& expect, bool expect_ok)
     CHECK(!dir.empty());
     setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
     setenv("FAKE_LOCKER_MODE", mode, 1);
+    unsetenv("FAKE_LOCKER_COUNT");
     const auto locker = std::filesystem::path(FAKE_LOCKER_PATH);
     const pid_t daemon = start_daemon(locker);
     CHECK(daemon > 0);
@@ -244,6 +245,31 @@ int main(int, char**)
         std::filesystem::remove_all(dir, ec);
     }
     run_case("hang-ignore-term", "ERR lock timed out\n", false);
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "hang-ignore-term", 1);
+        const auto count_file = dir / "spawns";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string first;
+        CHECK(latch::ask_daemon("lock", first));
+        CHECK(first == "ERR lock timed out\n");
+        CHECK(read_count(count_file) == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(read_count(count_file) == 1);
+        std::string second;
+        CHECK(latch::ask_daemon("lock", second));
+        CHECK(second == "ERR lock timed out\n" || second == "ERR lock failed\n");
+        CHECK(read_count(count_file) == 2);
+        stop_daemon(daemon);
+        unsetenv("FAKE_LOCKER_COUNT");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     {
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());

@@ -100,6 +100,7 @@ case $mode in
         stay
         ;;
     hang-ignore-term)
+        bump_count >/dev/null
         trap '' TERM
         stay
         ;;

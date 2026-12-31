@@ -208,7 +208,7 @@ target_compile_definitions(runtime_lock_test PRIVATE
     FAKE_LOCKER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_locker.sh")
 latch_warnings(runtime_lock_test)
 add_test(NAME runtime_lock COMMAND runtime_lock_test)
-set_tests_properties(runtime_lock PROPERTIES TIMEOUT 45)
+set_tests_properties(runtime_lock PROPERTIES TIMEOUT 70)
 set_tests_properties(cli_config PROPERTIES
     PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")

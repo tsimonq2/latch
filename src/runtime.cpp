@@ -416,7 +416,7 @@ private:
             return;
         }
         const pid_t dying = child_pid_;
-        daemon_.on_spawn_failed();
+        retiring_ = true;
         if (!pending_lock_clients_.empty()) {
             finish_lock_clients("ERR lock timed out\n");
         }
@@ -458,6 +458,15 @@ private:
             }
             return;
         }
+        if (retiring_) {
+            retiring_ = false;
+            daemon_.on_spawn_failed();
+            if (!pending_lock_clients_.empty()) {
+                daemon_.on_lock_request();
+                start_recovery_watch();
+                return;
+            }
+        }
         daemon_.on_child_exited();
         finish_lock_clients("ERR lock failed\n");
     }
@@ -490,6 +499,9 @@ private:
 
     void spawn()
     {
+        if (child_pid_ > 0) {
+            return;
+        }
         retire_ready();
         std::string program = program_.string();
         if (program.empty() || program == "/proc/self/exe") {
@@ -611,6 +623,7 @@ private:
     bool already_ = false;
     bool recovering_ = false;
     bool recovery_armed_ = false;
+    bool retiring_ = false;
     int recovery_delay_ms_ = 250;
     static constexpr int kLockReadyTimeoutMs = 5000;
 };
