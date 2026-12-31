@@ -18,14 +18,18 @@
 namespace latch {
 namespace {
 
-QString path_from_display(QDBusArgument argument)
+QString path_from_display(const QDBusArgument& argument)
 {
     argument.beginStructure();
     QString name;
     QDBusObjectPath path;
     argument >> name >> path;
     argument.endStructure();
-    return path.path();
+    const QString value = path.path();
+    if (value.isEmpty() || value == QLatin1String("/")) {
+        return {};
+    }
+    return value;
 }
 
 } // namespace
@@ -110,7 +114,11 @@ QString SystemLogin1::session_path() const
     if (argument.currentType() != QDBusArgument::StructureType) {
         return {};
     }
-    return path_from_display(argument);
+    const QString resolved = path_from_display(argument);
+    if (resolved.isEmpty() || resolved == QLatin1String("/")) {
+        return {};
+    }
+    return resolved;
 }
 
 void SystemLogin1::set_locked(bool locked)

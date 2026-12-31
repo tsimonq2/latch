@@ -42,9 +42,26 @@ class Login1(dbus.service.Object):
         pass
 
 
+class User(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/org/freedesktop/login1/user/self")
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        if interface == "org.freedesktop.login1.User" and name == "Display":
+            path = os.environ.get("LATCH_DISPLAY_PATH", "/")
+            path_file = os.environ.get("LATCH_DISPLAY_PATH_FILE")
+            if path_file and os.path.exists(path_file):
+                with open(path_file, encoding="utf-8") as src:
+                    path = src.read().strip() or path
+            return dbus.Struct((dbus.String("seat0"), dbus.ObjectPath(path)), signature="so")
+        raise dbus.exceptions.DBusException("unknown property")
+
+
 def main():
     bus = dbus.SystemBus()
     login = Login1(bus)
+    user = User(bus)
     loop = GLib.MainLoop()
 
     def maybe_sleep():

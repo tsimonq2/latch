@@ -176,6 +176,13 @@ target_include_directories(daemon_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests
 latch_warnings(daemon_test)
 add_test(NAME daemon COMMAND daemon_test)
 
+add_executable(logind_display_test tests/logind_display_test.cpp)
+target_link_libraries(logind_display_test PRIVATE latch_daemon Qt6::Core Qt6::DBus)
+target_include_directories(logind_display_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(logind_display_test)
+add_test(NAME logind_display COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/logind_display.sh $<TARGET_FILE:logind_display_test>)
+set_tests_properties(logind_display PROPERTIES TIMEOUT 15)
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
 

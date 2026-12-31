@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+test_bin=$1
+root=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$root"' EXIT
+dbus-daemon --session --fork --address="unix:path=$root/bus" --print-address=1 >/dev/null
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$root/bus"
+export LATCH_INHIBIT_FD_FILE="$root/inhibit-fd"
+unset XDG_SESSION_ID || true
+export LATCH_DISPLAY_PATH=/org/freedesktop/login1/session/_1
+export LATCH_DISPLAY_PATH_FILE="$root/display-path"
+printf '%s\n' "$LATCH_DISPLAY_PATH" >"$LATCH_DISPLAY_PATH_FILE"
+
+python3 "$(dirname "$0")/fake_login1.py" >"$root/login1.log" 2>&1 &
+i=0
+while [ "$i" -lt 50 ]; do
+    if dbus-send --bus="$DBUS_SYSTEM_BUS_ADDRESS" --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.login1 2>/dev/null | grep -q true; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.05
+done
+
+export LATCH_EXPECT_SESSION=/org/freedesktop/login1/session/_1
+"$test_bin"
+
+printf '/\n' >"$LATCH_DISPLAY_PATH_FILE"
+unset LATCH_EXPECT_SESSION
+"$test_bin"
+
+echo "logind display fallback ok"
