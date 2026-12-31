@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -330,6 +331,8 @@ private:
         if (n == 1 && byte == '\n') {
             daemon_.on_child_ready();
             recovering_ = false;
+            recovery_armed_ = false;
+            recovery_delay_ms_ = 250;
             child_ready_timer_.stop();
             finish_lock_clients("OK\n");
             return true;
@@ -349,8 +352,21 @@ private:
         if (!recovering_ || child_pid_ > 0 || !daemon_.locked()) {
             return;
         }
+        if (!recovery_armed_) {
+            if (!daemon_.on_child_crashed()) {
+                schedule_recovery_retry(10000);
+                return;
+            }
+            recovery_armed_ = true;
+        }
+        recovery_armed_ = false;
         daemon_.on_lock_request();
         start_recovery_watch();
+    }
+
+    void schedule_recovery_retry(int delay_ms)
+    {
+        QTimer::singleShot(delay_ms, this, [this] { retry_recovery(); });
     }
 
     void fail_spawn()
@@ -360,7 +376,13 @@ private:
         if (recovering_) {
             daemon_.on_spawn_failed();
             if (daemon_.on_child_crashed()) {
-                QTimer::singleShot(200, this, [this] { retry_recovery(); });
+                recovery_armed_ = true;
+                const int delay = recovery_delay_ms_;
+                recovery_delay_ms_ = std::min(recovery_delay_ms_ * 2, 5000);
+                schedule_recovery_retry(delay);
+            } else {
+                recovery_armed_ = false;
+                schedule_recovery_retry(10000);
             }
             return;
         }
@@ -373,10 +395,11 @@ private:
         if (!recovering_ || daemon_.covered() || child_pid_ <= 0) {
             return;
         }
-        kill(child_pid_, SIGTERM);
-        QTimer::singleShot(200, this, [this] {
-            if (recovering_ && !daemon_.covered() && child_pid_ > 0) {
-                kill(child_pid_, SIGKILL);
+        const pid_t dying = child_pid_;
+        kill(dying, SIGTERM);
+        QTimer::singleShot(200, this, [this, dying] {
+            if (child_pid_ == dying && recovering_ && !daemon_.covered()) {
+                kill(dying, SIGKILL);
             }
         });
     }
@@ -391,16 +414,22 @@ private:
         pidfd_.reset();
         ready_timer_.stop();
         child_ready_timer_.stop();
-        if (unlocked) {
+        if (unlocked && was_covered && !recovering_) {
             recovering_ = false;
+            recovery_armed_ = false;
+            recovery_delay_ms_ = 250;
             daemon_.on_child_exited();
             return;
         }
         if (was_covered || recovering_) {
             recovering_ = true;
             if (daemon_.on_child_crashed()) {
+                recovery_armed_ = false;
                 daemon_.on_lock_request();
                 start_recovery_watch();
+            } else {
+                recovery_armed_ = false;
+                schedule_recovery_retry(10000);
             }
             return;
         }
@@ -488,7 +517,7 @@ private:
             if (pipe_fd[0] != 3) {
                 close(pipe_fd[0]);
             }
-            execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", nullptr);
+            execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", nullptr);
             _exit(127);
         }
         close(pipe_fd[1]);
@@ -504,6 +533,8 @@ private:
             if (n == 1 && byte == '\n') {
                 daemon_.on_child_ready();
                 recovering_ = false;
+                recovery_armed_ = false;
+                recovery_delay_ms_ = 250;
                 ready_timer_.stop();
                 child_ready_timer_.stop();
                 finish_lock_clients("OK\n");
@@ -541,6 +572,8 @@ private:
     pid_t child_pid_ = -1;
     bool already_ = false;
     bool recovering_ = false;
+    bool recovery_armed_ = false;
+    int recovery_delay_ms_ = 250;
     static constexpr int kLockReadyTimeoutMs = 5000;
 };
 

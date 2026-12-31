@@ -176,6 +176,7 @@ int main(int, char**)
     run_case("hang", "ERR lock timed out\n", false);
     run_recovery_case("crash", 2, std::chrono::milliseconds(1500));
     run_recovery_case("crash-fail", 3, std::chrono::milliseconds(1500));
+    run_recovery_case("crash-exit0", 3, std::chrono::milliseconds(1500));
     run_recovery_case("hang-replace", 3, std::chrono::milliseconds(8000));
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
