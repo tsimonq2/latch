@@ -36,6 +36,8 @@ struct Mock {
     bool lock_immediately = false;
     bool type_password = true;
     bool reject = false;
+    bool replace_seat = false;
+    bool seat_replaced = false;
     int output_count = 1;
     std::atomic<int> commits{0};
     std::atomic<bool> locked_sent{false};
@@ -44,6 +46,7 @@ struct Mock {
     std::atomic<bool> running{true};
     wl_resource* lock_resource = nullptr;
     wl_resource* keyboard = nullptr;
+    wl_global* seat_global = nullptr;
     std::string keymap;
     std::vector<uint32_t> keys;
     int surfaces = 0;
@@ -110,7 +113,8 @@ void surface_commit(wl_client*, wl_resource* resource)
 {
     auto* mock = mock_from(resource);
     const int seen = ++mock->commits;
-    if (seen >= mock->output_count && mock->type_password && mock->locked_sent.load()) {
+    if (seen >= mock->output_count && mock->type_password && mock->locked_sent.load() &&
+        (!mock->replace_seat || mock->seat_replaced)) {
         mock->type_secret();
     }
     if (seen >= mock->output_count && !mock->lock_immediately && !mock->locked_sent.load()) {
@@ -368,7 +372,7 @@ void Mock::type_secret()
 void Mock::add_globals()
 {
     tags.clear();
-    tags.reserve(8);
+    tags.reserve(16);
     auto add = [this](const wl_interface* interface, const void* implementation, int version, const char* name,
                       int width, int height) {
         tags.push_back(Tagged{this, interface, implementation, name, width, height});
@@ -376,7 +380,8 @@ void Mock::add_globals()
     };
     add(&wl_compositor_interface, &kCompositor, 6, nullptr, 0, 0);
     add(&wl_shm_interface, &kShm, 1, nullptr, 0, 0);
-    add(&wl_seat_interface, &kSeat, 5, nullptr, 0, 0);
+    tags.push_back(Tagged{this, &wl_seat_interface, &kSeat, nullptr, 0, 0});
+    seat_global = wl_global_create(display, &wl_seat_interface, 5, &tags.back(), bind_tagged);
     add(&ext_session_lock_manager_v1_interface, &kManager, 1, nullptr, 0, 0);
     const char* names[] = {"DP-1", "HDMI-A-1"};
     for (int i = 0; i < output_count && i < 2; ++i) {
@@ -387,6 +392,16 @@ void Mock::add_globals()
 void Mock::loop()
 {
     while (running) {
+        if (replace_seat && locked_sent.load() && !seat_replaced && commits.load() > 0 && seat_global != nullptr) {
+            wl_global_destroy(seat_global);
+            keyboard = nullptr;
+            tags.push_back(Tagged{this, &wl_seat_interface, &kSeat, nullptr, 0, 0});
+            seat_global = wl_global_create(display, &wl_seat_interface, 5, &tags.back(), bind_tagged);
+            seat_replaced = true;
+        }
+        if (replace_seat && seat_replaced && keyboard != nullptr && type_password && locked_sent.load()) {
+            type_secret();
+        }
         wl_display_flush_clients(display);
         wl_event_loop_dispatch(wl_display_get_event_loop(display), 20);
     }
@@ -642,6 +657,35 @@ void test_cancelled_compose_adds_nothing()
     std::filesystem::remove_all(runtime);
 }
 
+void test_seat_replacement_unlocks()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.replace_seat = true;
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.unlocked.load());
+    CHECK(mock.seat_replaced);
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -670,6 +714,7 @@ int main()
     test_long_key_utf8();
     test_dead_key_compose();
     test_cancelled_compose_adds_nothing();
+    test_seat_replacement_unlocks();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

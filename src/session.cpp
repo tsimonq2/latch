@@ -27,6 +27,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace latch {
@@ -60,6 +61,9 @@ struct Client {
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
     wl_seat* seat = nullptr;
+    uint32_t seat_name = 0;
+    uint32_t seat_version = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> seats;
     wl_keyboard* keyboard = nullptr;
     ext_session_lock_manager_v1* manager = nullptr;
     ext_session_lock_v1* lock = nullptr;
@@ -874,7 +878,20 @@ void on_enter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*
     client->focus = surface;
     repaint(*client);
 }
-void on_leave(void*, wl_keyboard*, uint32_t, wl_surface*) {}
+void on_leave(void* data, wl_keyboard*, uint32_t, wl_surface*)
+{
+    auto* client = static_cast<Client*>(data);
+    client->focus = nullptr;
+    client->caps_lock = false;
+    reset_compose(*client);
+    if (client->keymap != nullptr) {
+        if (client->key_state != nullptr) {
+            xkb_state_unref(client->key_state);
+        }
+        client->key_state = xkb_state_new(client->keymap);
+    }
+    repaint(*client);
+}
 
 void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state)
 {
@@ -955,6 +972,15 @@ void seat_caps(void* data, wl_seat* seat, uint32_t capabilities)
     auto* client = static_cast<Client*>(data);
     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) == 0) {
         release_keyboard(*client);
+        client->focus = nullptr;
+        client->caps_lock = false;
+        reset_compose(*client);
+        if (client->keymap != nullptr) {
+            if (client->key_state != nullptr) {
+                xkb_state_unref(client->key_state);
+            }
+            client->key_state = xkb_state_new(client->keymap);
+        }
         return;
     }
     if (client->keyboard == nullptr) {
@@ -996,6 +1022,8 @@ void output_description(void*, wl_output*, const char*) {}
 const wl_output_listener kOutputListener{output_geometry, output_mode, output_done, output_scale, output_name,
                                          output_description};
 
+void bind_seat(Client& client, uint32_t name, uint32_t version);
+
 void on_global(void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t version)
 {
     auto* client = static_cast<Client*>(data);
@@ -1004,10 +1032,11 @@ void on_global(void* data, wl_registry* registry, uint32_t name, const char* int
             wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 6u)));
     } else if (std::strcmp(interface, wl_shm_interface.name) == 0 && client->shm == nullptr) {
         client->shm = static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
-    } else if (std::strcmp(interface, wl_seat_interface.name) == 0 && client->seat == nullptr) {
-        client->seat = static_cast<wl_seat*>(
-            wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u)));
-        wl_seat_add_listener(client->seat, &kSeatListener, client);
+    } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
+        client->seats.emplace_back(name, version);
+        if (client->seat == nullptr) {
+            bind_seat(*client, name, version);
+        }
     } else if (std::strcmp(interface, wl_output_interface.name) == 0) {
         Output output;
         output.id = name;
@@ -1025,9 +1054,59 @@ void on_global(void* data, wl_registry* registry, uint32_t name, const char* int
     }
 }
 
+void bind_seat(Client& client, uint32_t name, uint32_t version)
+{
+    if (client.registry == nullptr || client.seat != nullptr) {
+        return;
+    }
+    client.seat = static_cast<wl_seat*>(
+        wl_registry_bind(client.registry, name, &wl_seat_interface, std::min(version, 5u)));
+    client.seat_name = name;
+    client.seat_version = version;
+    wl_seat_add_listener(client.seat, &kSeatListener, &client);
+}
+
+void drop_seat(Client& client)
+{
+    release_keyboard(client);
+    client.focus = nullptr;
+    client.caps_lock = false;
+    reset_compose(client);
+    if (client.key_state != nullptr) {
+        xkb_state_unref(client.key_state);
+        client.key_state = nullptr;
+    }
+    if (client.keymap != nullptr) {
+        xkb_keymap_unref(client.keymap);
+        client.keymap = nullptr;
+    }
+    if (client.seat != nullptr) {
+        if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(client.seat)) >= WL_SEAT_RELEASE_SINCE_VERSION) {
+            wl_seat_release(client.seat);
+        } else {
+            wl_seat_destroy(client.seat);
+        }
+        client.seat = nullptr;
+    }
+    client.seat_name = 0;
+    client.seat_version = 0;
+}
+
 void on_global_remove(void* data, wl_registry*, uint32_t name)
 {
     auto* client = static_cast<Client*>(data);
+    const auto seat = std::find_if(client->seats.begin(), client->seats.end(),
+                                   [name](const auto& item) { return item.first == name; });
+    if (seat != client->seats.end()) {
+        client->seats.erase(seat);
+        if (client->seat_name == name) {
+            drop_seat(*client);
+            if (!client->seats.empty()) {
+                bind_seat(*client, client->seats.front().first, client->seats.front().second);
+            }
+        }
+        return;
+    }
     auto* slot = output_from_id(*client, name);
     if (slot == nullptr) {
         return;
