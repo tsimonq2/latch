@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <csignal>
 #include <signal.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -74,6 +76,9 @@ pid_t start_daemon(const std::filesystem::path& locker)
     }
     if (setpgid(0, 0) != 0) {
         _exit(127);
+    }
+    if (std::getenv("FAKE_IGNORE_SIGCHLD") != nullptr) {
+        std::signal(SIGCHLD, SIG_IGN);
     }
     if (freopen("/dev/null", "w", stdout) == nullptr || freopen("/dev/null", "w", stderr) == nullptr) {
         _exit(127);
@@ -216,6 +221,58 @@ int main(int, char**)
     run_recovery_case("crash-fail", 3, std::chrono::milliseconds(1500));
     run_recovery_case("crash-exit0", 3, std::chrono::milliseconds(1500));
     run_recovery_case("hang-replace", 3, std::chrono::milliseconds(8000));
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        setenv("FAKE_IGNORE_SIGCHLD", "1", 1);
+        const auto count_file = dir / "spawns";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        pid_t locker = -1;
+        for (int i = 0; i < 50 && locker < 0; ++i) {
+            const auto task = std::filesystem::path("/proc") / std::to_string(daemon) / "task";
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+                std::ifstream stat(entry.path() / "stat");
+                std::string line;
+                if (!std::getline(stat, line)) {
+                    continue;
+                }
+                const auto close = line.rfind(')');
+                if (close == std::string::npos) {
+                    continue;
+                }
+                std::istringstream rest(line.substr(close + 2));
+                std::string state;
+                std::string ppid;
+                if (rest >> state >> ppid && ppid == std::to_string(daemon)) {
+                    locker = static_cast<pid_t>(std::stoi(entry.path().filename().string()));
+                    break;
+                }
+            }
+            if (locker < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        CHECK(locker > 0);
+        CHECK(kill(locker, SIGKILL) == 0);
+        CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(2000)));
+        std::string status;
+        CHECK(latch::ask_daemon("status", status));
+        CHECK(status.rfind("OK locked", 0) == 0 || status == "OK recovering\n" || status == "OK starting\n");
+        CHECK(status != "OK unlocked\n");
+        stop_daemon(daemon);
+        unsetenv("FAKE_IGNORE_SIGCHLD");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

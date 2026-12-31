@@ -33,6 +33,7 @@ stay() {
 }
 case $mode in
     ready)
+        bump_count >/dev/null
         printf '\n' >&"$ready_fd"
         stay
         ;;

@@ -298,17 +298,33 @@ private:
         finish_lock_clients("ERR lock timed out\n");
     }
 
+    void note_child_lost()
+    {
+        // waitpid cannot report the exit. Treat the missing child as a crash,
+        // not as a clean unlock.
+        note_child_status(SIGKILL);
+    }
+
     void note_child_gone()
     {
         if (child_pid_ <= 0) {
             return;
         }
         int status = 0;
-        const pid_t got = waitpid(child_pid_, &status, WNOHANG);
+        pid_t got = 0;
+        do {
+            got = waitpid(child_pid_, &status, WNOHANG);
+        } while (got < 0 && errno == EINTR);
         if (got == 0) {
             return;
         }
-        note_child_status(status);
+        if (got == child_pid_) {
+            note_child_status(status);
+            return;
+        }
+        if (got < 0 && errno == ECHILD) {
+            note_child_lost();
+        }
     }
 
     void retire_ready()
@@ -555,8 +571,15 @@ private:
             note_child_gone();
             if (dying > 0 && child_pid_ == dying) {
                 int status = 0;
-                waitpid(dying, &status, 0);
-                note_child_status(status);
+                pid_t got = 0;
+                do {
+                    got = waitpid(dying, &status, 0);
+                } while (got < 0 && errno == EINTR);
+                if (got == dying) {
+                    note_child_status(status);
+                } else if (got < 0 && errno == ECHILD) {
+                    note_child_lost();
+                }
             }
         });
         start_recovery_watch();
@@ -589,6 +612,7 @@ private:
 int run_daemon(const Config& config, std::function<std::expected<Config, std::string>()> reload,
                std::filesystem::path lock_program)
 {
+    std::signal(SIGCHLD, SIG_DFL);
     SystemLogin1 login;
     DaemonLoop loop(config, login, std::move(reload), std::move(lock_program));
     if (!loop.listen()) {
