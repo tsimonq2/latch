@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <string>
 #include <thread>
@@ -82,6 +83,8 @@ struct Client {
     int auth_fd = -1;
     std::thread auth_thread;
     std::atomic<bool> auth_ok{false};
+    std::atomic<bool> auth_done{false};
+    bool ready_write_failed = false;
 
     explicit Client(SessionRequest request_in)
         : request(std::move(request_in))
@@ -290,16 +293,75 @@ void repaint(Client& client)
     }
 }
 
+bool write_all(int fd, const void* data, std::size_t size)
+{
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::size_t done = 0;
+    while (done < size) {
+        const ssize_t wrote = write(fd, bytes + done, size - done);
+        if (wrote > 0) {
+            done += static_cast<std::size_t>(wrote);
+            continue;
+        }
+        if (wrote < 0 && errno == EINTR) {
+            continue;
+        }
+        if (wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd wait{};
+            wait.fd = fd;
+            wait.events = POLLOUT;
+            const int ready = poll(&wait, 1, 1000);
+            if (ready < 0 && errno == EINTR) {
+                continue;
+            }
+            if (ready > 0) {
+                continue;
+            }
+            errno = EAGAIN;
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool read_all(int fd, void* data, std::size_t size)
+{
+    auto* bytes = static_cast<unsigned char*>(data);
+    std::size_t done = 0;
+    while (done < size) {
+        const ssize_t got = read(fd, bytes + done, size - done);
+        if (got > 0) {
+            done += static_cast<std::size_t>(got);
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 void maybe_ready(Client& client)
 {
     if (client.ready_sent || !client.machine.secure()) {
         return;
     }
-    client.ready_sent = true;
     if (client.request.ready_fd >= 0) {
         const char byte = '\n';
-        (void)write(client.request.ready_fd, &byte, 1);
+        if (!write_all(client.request.ready_fd, &byte, 1)) {
+            const int saved = errno;
+            if (!client.ready_write_failed) {
+                std::cerr << "latch: failed to write readiness: " << std::strerror(saved) << "\n";
+                client.ready_write_failed = true;
+            }
+            if (saved == EAGAIN || saved == EWOULDBLOCK || saved == EINTR) {
+                return;
+            }
+        }
     }
+    client.ready_sent = true;
     if (client.request.on_ready) {
         client.request.on_ready();
     }
@@ -412,6 +474,7 @@ void begin_auth(Client& client)
     client.checking = true;
     client.failed = false;
     client.fail_message.clear();
+    client.auth_done.store(false, std::memory_order_relaxed);
     SecretBuffer secret = std::move(client.password);
     client.password.wipe();
     repaint(client);
@@ -457,10 +520,17 @@ void begin_auth(Client& client)
         secret.wipe();
         client.auth_ok.store(reply.ok);
         client.auth_message = reply.message;
-        const uint64_t one = 1;
-        if (client.auth_fd >= 0) {
-            (void)write(client.auth_fd, &one, sizeof one);
+        bool notified = true;
+        if (client.auth_fd >= 0 && !client.request.fail_auth_notify) {
+            const uint64_t one = 1;
+            notified = write_all(client.auth_fd, &one, sizeof one);
+        } else if (client.request.fail_auth_notify) {
+            notified = false;
         }
+        if (!notified) {
+            std::cerr << "latch: failed to notify authentication completion\n";
+        }
+        client.auth_done.store(true, std::memory_order_release);
     });
 }
 
@@ -563,12 +633,18 @@ void finish_auth(Client& client)
 {
     uint64_t value = 0;
     if (client.auth_fd >= 0) {
-        (void)read(client.auth_fd, &value, sizeof value);
+        if (!read_all(client.auth_fd, &value, sizeof value) &&
+            errno != EAGAIN && errno != EWOULDBLOCK &&
+            !client.auth_done.load(std::memory_order_acquire)) {
+            client.auth_ok.store(false);
+            client.auth_message = "authentication notification failed";
+        }
     }
     if (client.auth_thread.joinable()) {
         client.auth_thread.join();
     }
     client.checking = false;
+    client.auth_done.store(false, std::memory_order_relaxed);
     if (!client.auth_ok.load()) {
         client.failed = true;
         client.fail_message = client.auth_message;
@@ -906,7 +982,9 @@ int run_session(const SessionRequest& request)
             }
             client.running = false;
         }
-        if (client.running && client.checking && count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0) {
+        if (client.running && client.checking &&
+            (client.auth_done.load(std::memory_order_acquire) ||
+             (count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0))) {
             finish_auth(client);
         } else if (client.running && waited == 0) {
             repaint(client);

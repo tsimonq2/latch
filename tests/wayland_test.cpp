@@ -450,6 +450,69 @@ void test_round_trip(bool immediate, bool expiry_notice = false)
     std::filesystem::remove_all(runtime);
 }
 
+void test_failed_ready_write_still_unlocks()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.start(runtime);
+    const int ready_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(ready_fd >= 0);
+    latch::SessionRequest request;
+    request.ready_fd = ready_fd;
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    const int code = latch::run_session(request);
+    if (ready_fd >= 0) {
+        close(ready_fd);
+    }
+    CHECK(code == 0);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
+void test_failed_auth_notify_still_unlocks()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.fail_auth_notify = true;
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    const int code = latch::run_session(request);
+    CHECK(code == 0);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -473,6 +536,8 @@ int main()
     test_round_trip(false);
     test_round_trip(true);
     test_round_trip(false, true);
+    test_failed_ready_write_still_unlocks();
+    test_failed_auth_notify_still_unlocks();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
