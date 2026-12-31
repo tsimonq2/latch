@@ -826,6 +826,36 @@ int main(int argc, char** argv)
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+    {
+        // The locker can release the screen and stay alive until PAM finishes.
+        // Once its record is gone, the daemon must not keep reporting a lock.
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        unsetenv("FAKE_LOCKER_COUNT");
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        CHECK(latch::read_locker_record().has_value());
+        latch::clear_locker_record();
+        bool unlocked = false;
+        for (int i = 0; i < 40 && !unlocked; ++i) {
+            unlocked = latch::ask_daemon("status", reply) && reply == "OK unlocked\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK(unlocked);
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        CHECK(latch::ask_daemon("status", reply));
+        CHECK(reply.rfind("OK locked", 0) == 0);
+        stop_daemon(daemon);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

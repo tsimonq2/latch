@@ -128,6 +128,8 @@ public:
         recovery_retry_timer_.setSingleShot(true);
         recovery_retry_timer_.setTimerType(Qt::PreciseTimer);
         connect(&recovery_retry_timer_, &QTimer::timeout, this, [this] { retry_recovery(); });
+        coverage_timer_.setInterval(100);
+        connect(&coverage_timer_, &QTimer::timeout, this, [this] { note_coverage_gone(); });
     }
 
     bool listen()
@@ -247,6 +249,8 @@ private:
         const long long age = record->locked_at > 0 && now > record->locked_at ? now - record->locked_at : 0;
         daemon_.on_child_adopted(std::chrono::seconds(age));
         watch_child(record->pid);
+        record_seen_ = true;
+        coverage_timer_.start();
         return true;
     }
 
@@ -331,6 +335,7 @@ private:
             handle_lock(client);
             return;
         }
+        note_coverage_gone();
         const auto reply = daemon_.on_line(line);
         send_reply(client, reply);
         close(client);
@@ -340,6 +345,7 @@ private:
     {
         // Checking the child can reap a crash and start a replacement, so look
         // at the coverage only afterwards.
+        note_coverage_gone();
         const bool alive = child_alive();
         if (alive && daemon_.covered()) {
             send_reply(client, "OK\n");
@@ -348,6 +354,15 @@ private:
         }
         pending_lock_clients_.push_back(client);
         unlock_when_ready_ = false;
+        // The previous locker unlocked and has not exited yet. Starting another
+        // one now would leave two children, and the old exit would look like
+        // the new lock ended.
+        if (clean_unlock_ && child_pid_ > 0) {
+            if (!lock_wait_timer_.isActive()) {
+                lock_wait_timer_.start();
+            }
+            return;
+        }
         daemon_.on_lock_request();
         if (child_pid_ <= 0 && !daemon_.covered() && !recovering_) {
             finish_lock_clients("ERR lock failed\n");
@@ -458,6 +473,11 @@ private:
         }
         if (child_pid_ > 0) {
             write_locker_record(child_pid_, locked_since_epoch_);
+            const auto record = read_locker_record();
+            record_seen_ = record && record->pid == child_pid_;
+            if (record_seen_) {
+                coverage_timer_.start();
+            }
         }
         recovering_ = false;
         daemon_.set_recovering(false);
@@ -568,10 +588,47 @@ private:
         });
     }
 
+    void note_coverage_gone()
+    {
+        if (!record_seen_ || !daemon_.covered() || child_pid_ <= 0) {
+            return;
+        }
+        if (read_locker_record()) {
+            return;
+        }
+        // The locker removes its record only after it releases the compositor
+        // lock. It can stay alive until a PAM check finishes, and until it
+        // exits the daemon must not treat the session as still covered.
+        record_seen_ = false;
+        clean_unlock_ = true;
+        recovering_ = false;
+        recovery_armed_ = false;
+        recovery_retry_timer_.stop();
+        locked_since_epoch_ = 0;
+        daemon_.set_recovering(false);
+        daemon_.on_child_exited();
+        coverage_timer_.stop();
+        kill(child_pid_, SIGTERM);
+    }
+
     void note_child_status(int status)
     {
         (void)take_ready_byte();
         retire_ready();
+        coverage_timer_.stop();
+        record_seen_ = false;
+        if (clean_unlock_) {
+            clean_unlock_ = false;
+            child_pid_ = -1;
+            pidfd_.reset();
+            stop_poll_timer();
+            child_ready_timer_.stop();
+            if (!pending_lock_clients_.empty()) {
+                daemon_.on_lock_request();
+                start_recovery_watch();
+            }
+            return;
+        }
         const bool was_covered = daemon_.covered();
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         child_pid_ = -1;
@@ -829,6 +886,7 @@ private:
     QTimer lock_wait_timer_;
     QTimer child_ready_timer_;
     QTimer recovery_retry_timer_;
+    QTimer coverage_timer_;
     QTimer* poll_timer_ = nullptr;
     std::vector<int> pending_lock_clients_;
     pid_t child_pid_ = -1;
@@ -836,6 +894,8 @@ private:
     bool recovering_ = false;
     bool recovery_armed_ = false;
     bool adopted_ = false;
+    bool record_seen_ = false;
+    bool clean_unlock_ = false;
     unsigned long long adopted_start_ = 0;
     long long locked_since_epoch_ = 0;
     bool unlock_when_ready_ = false;
