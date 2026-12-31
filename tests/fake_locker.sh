@@ -80,6 +80,15 @@ case $mode in
         printf '\n' >&"$ready_fd"
         stay
         ;;
+    ready-then-slow)
+        count=$(bump_count)
+        if [ "$count" -gt 1 ]; then
+            sleep 1.5
+            : >"$FAKE_LOCKER_READY_MARK"
+        fi
+        printf '\n' >&"$ready_fd"
+        stay
+        ;;
     crash)
         count=$(bump_count)
         printf '\n' >&"$ready_fd"

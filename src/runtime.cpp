@@ -320,7 +320,10 @@ private:
 
     void handle_lock(int client)
     {
-        if (daemon_.covered() && child_alive()) {
+        // Checking the child can reap a crash and start a replacement, so look
+        // at the coverage only afterwards.
+        const bool alive = child_alive();
+        if (alive && daemon_.covered()) {
             send_reply(client, "OK\n");
             close(client);
             return;

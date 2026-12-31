@@ -577,6 +577,53 @@ int main(int, char**)
         std::filesystem::remove_all(dir, ec);
     }
     {
+        // The locker is already dead when the next lock request arrives. The
+        // daemon must wait for the slow replacement before it answers OK.
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready-then-slow", 1);
+        const auto count_file = dir / "spawns";
+        const auto pid_file = dir / "locker.pid";
+        const auto mark = dir / "replacement-ready";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        setenv("FAKE_LOCKER_PIDFILE", pid_file.c_str(), 1);
+        setenv("FAKE_LOCKER_READY_MARK", mark.c_str(), 1);
+        // Polling leaves the dead child for the lock request to find.
+        setenv("LATCH_FORCE_CHILD_POLL", "1", 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        const int locker = read_count(pid_file);
+        CHECK(locker > 0);
+        if (locker > 0) {
+            CHECK(kill(locker, SIGKILL) == 0);
+            for (int i = 0; i < 1000; ++i) {
+                std::ifstream stat(std::filesystem::path("/proc") / std::to_string(locker) / "stat");
+                std::string line;
+                if (!std::getline(stat, line) || line.find(") Z") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+        std::error_code ec;
+        CHECK(!std::filesystem::exists(mark, ec));
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(std::filesystem::exists(mark, ec));
+        CHECK(reply == "OK\n");
+        CHECK(read_count(count_file) == 2);
+        stop_daemon(daemon);
+        unsetenv("LATCH_FORCE_CHILD_POLL");
+        unsetenv("FAKE_LOCKER_COUNT");
+        unsetenv("FAKE_LOCKER_PIDFILE");
+        unsetenv("FAKE_LOCKER_READY_MARK");
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
         // A second daemon exits without replacing the running one's snapshot.
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());
