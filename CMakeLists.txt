@@ -135,13 +135,32 @@ add_test(NAME auth_unit COMMAND auth_unit_test)
 
 find_library(PAM_WRAPPER pam_wrapper)
 if(PAM_WRAPPER)
+    get_filename_component(PAM_WRAPPER_DIR "${PAM_WRAPPER}" DIRECTORY)
+    find_file(PAM_MATRIX pam_matrix.so
+        HINTS "${PAM_WRAPPER_DIR}/pam_wrapper"
+        PATH_SUFFIXES pam_wrapper)
+endif()
+if(PAM_WRAPPER AND PAM_MATRIX)
     add_executable(auth_test tests/auth_test.cpp)
     target_link_libraries(auth_test PRIVATE latch_auth)
     target_include_directories(auth_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(auth_test PRIVATE
+        LATCH_PAM_WRAPPER_PATH="${PAM_WRAPPER}"
+        LATCH_PAM_MATRIX_PATH="${PAM_MATRIX}")
+    if(LATCH_SANITIZERS)
+        execute_process(
+            COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libasan.so
+            OUTPUT_VARIABLE LATCH_ASAN_LIB
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(EXISTS "${LATCH_ASAN_LIB}")
+            target_compile_definitions(auth_test PRIVATE LATCH_ASAN_PRELOAD="${LATCH_ASAN_LIB}")
+        endif()
+    endif()
     latch_warnings(auth_test)
     add_test(NAME auth COMMAND auth_test)
+    set_tests_properties(auth PROPERTIES TIMEOUT 30)
 else()
-    message(STATUS "libpam_wrapper not found; the live PAM test is skipped")
+    message(STATUS "libpam_wrapper or pam_matrix.so not found; the live PAM test is skipped")
 endif()
 
 add_library(latch_daemon STATIC src/daemon.cpp src/logind.cpp)
