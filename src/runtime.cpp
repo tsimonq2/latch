@@ -454,6 +454,7 @@ private:
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         child_pid_ = -1;
         pidfd_.reset();
+        stop_poll_timer();
         ready_timer_.stop();
         child_ready_timer_.stop();
         if (unlocked && was_covered && !recovering_) {
@@ -497,19 +498,27 @@ private:
 
     void watch_child(pid_t pid)
     {
+        stop_poll_timer();
         child_pid_ = pid;
-        const int raw = static_cast<int>(syscall(SYS_pidfd_open, pid, static_cast<unsigned int>(PIDFD_NONBLOCK)));
+        int raw = static_cast<int>(syscall(SYS_pidfd_open, pid, static_cast<unsigned int>(PIDFD_NONBLOCK)));
+        if (std::getenv("LATCH_FORCE_CHILD_POLL") != nullptr) {
+            if (raw >= 0) {
+                close(raw);
+            }
+            raw = -1;
+        }
         if (raw < 0) {
-            auto* timer = new QTimer(this);
-            timer->setInterval(200);
-            connect(timer, &QTimer::timeout, this, [this, timer] {
-                note_child_gone();
-                if (child_pid_ < 0) {
-                    timer->stop();
-                    timer->deleteLater();
-                }
-            });
-            timer->start();
+            if (poll_timer_ == nullptr) {
+                poll_timer_ = new QTimer(this);
+                poll_timer_->setInterval(200);
+                connect(poll_timer_, &QTimer::timeout, this, [this] {
+                    note_child_gone();
+                    if (child_pid_ < 0) {
+                        stop_poll_timer();
+                    }
+                });
+            }
+            poll_timer_->start();
             return;
         }
         pidfd_.reset(raw);
@@ -529,6 +538,13 @@ private:
         }
         snapshot_ = dir / "validated.yaml";
         return static_cast<bool>(write_config_snapshot(current_config_, snapshot_));
+    }
+
+    void stop_poll_timer()
+    {
+        if (poll_timer_ != nullptr) {
+            poll_timer_->stop();
+        }
     }
 
     void spawn()
@@ -654,6 +670,7 @@ private:
     QTimer ready_timer_;
     QTimer lock_wait_timer_;
     QTimer child_ready_timer_;
+    QTimer* poll_timer_ = nullptr;
     std::vector<int> pending_lock_clients_;
     pid_t child_pid_ = -1;
     bool already_ = false;

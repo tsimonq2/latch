@@ -309,6 +309,9 @@ int main(int, char**)
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+    setenv("LATCH_FORCE_CHILD_POLL", "1", 1);
+    run_recovery_case("crash", 2, std::chrono::milliseconds(1500));
+    unsetenv("LATCH_FORCE_CHILD_POLL");
     run_recovery_case("crash", 2, std::chrono::milliseconds(1500));
     run_recovery_case("crash-fail", 3, std::chrono::milliseconds(1500));
     run_recovery_case("crash-exit0", 3, std::chrono::milliseconds(1500));
