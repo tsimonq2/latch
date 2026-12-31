@@ -1245,6 +1245,8 @@ int run_session(const SessionRequest& request)
     while (client.running) {
         while (client.running && wl_display_prepare_read(client.display) != 0) {
             if (wl_display_dispatch_pending(client.display) < 0) {
+                // Only a real unlock may leave exit 0.
+                client.code = unlock_protocol_accepted(client) ? 0 : 2;
                 client.running = false;
             }
         }
