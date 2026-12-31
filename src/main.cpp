@@ -64,10 +64,26 @@ int main(int argc, char** argv)
         return 4;
     }
 
+    if (invocation.command == latch::Invocation::Command::Status ||
+        invocation.command == latch::Invocation::Command::Reload) {
+        std::string reply;
+        const char* name = invocation.command == latch::Invocation::Command::Status ? "status" : "reload";
+        if (!latch::ask_daemon(name, reply)) {
+            std::cerr << "latch daemon is not running\n";
+            return 1;
+        }
+        std::cout << reply;
+        return 0;
+    }
+
     auto loaded = latch::load_config(latch::request_from_environment(invocation.config));
     if (!loaded) {
-        std::cerr << loaded.error() << "\n";
-        return 4;
+        if (invocation.config.has_value()) {
+            std::cerr << loaded.error() << "\n";
+            return 4;
+        }
+        std::cerr << "latch: " << loaded.error() << "; using compiled defaults\n";
+        loaded = latch::Loaded{};
     }
     if (invocation.print_config) {
         std::cout << latch::print_config(*loaded, invocation.show_origin);
@@ -83,18 +99,6 @@ int main(int argc, char** argv)
     if (!latch::valid_pam_service_name(loaded->config.auth.pam_service)) {
         std::cerr << "latch: pam service is not a valid name\n";
         return 4;
-    }
-
-    if (invocation.command == latch::Invocation::Command::Status ||
-        invocation.command == latch::Invocation::Command::Reload) {
-        std::string reply;
-        const char* name = invocation.command == latch::Invocation::Command::Status ? "status" : "reload";
-        if (!latch::ask_daemon(name, reply)) {
-            std::cerr << "latch daemon is not running\n";
-            return 1;
-        }
-        std::cout << reply;
-        return 0;
     }
 
     if (invocation.command == latch::Invocation::Command::Settings) {
@@ -125,7 +129,11 @@ int main(int argc, char** argv)
         auto reload = [invocation]() -> std::expected<latch::Config, std::string> {
             auto again = latch::load_config(latch::request_from_environment(invocation.config));
             if (!again) {
-                return std::unexpected(again.error());
+                if (invocation.config.has_value()) {
+                    return std::unexpected(again.error());
+                }
+                std::cerr << "latch: " << again.error() << "; using compiled defaults\n";
+                again = latch::Loaded{};
             }
             if (!invocation.pam_service.empty()) {
                 again->config.auth.pam_service = invocation.pam_service;
