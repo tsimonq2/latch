@@ -115,6 +115,13 @@ inline void write_locker_record(pid_t pid, long long locked_at)
     }
 }
 
+// True only when the file is known to be gone, not when it cannot be read.
+inline bool locker_record_absent()
+{
+    std::error_code ec;
+    return !std::filesystem::exists(locker_record_path(), ec) && !ec;
+}
+
 // Removes the record only when it names this process. Another locker under the
 // same runtime directory must not erase a record it does not own.
 inline void clear_locker_record(pid_t owner = getpid())

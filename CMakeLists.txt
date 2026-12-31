@@ -243,6 +243,8 @@ add_test(NAME runtime_lock COMMAND runtime_lock_test)
 set_tests_properties(runtime_lock PROPERTIES TIMEOUT 70)
 add_test(NAME recovery_retry COMMAND runtime_lock_test retry-chain)
 set_tests_properties(recovery_retry PROPERTIES TIMEOUT 40)
+add_test(NAME locker_handover COMMAND runtime_lock_test handover)
+set_tests_properties(locker_handover PROPERTIES TIMEOUT 60)
 set_tests_properties(cli_config PROPERTIES
     PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")

@@ -9,6 +9,7 @@
 
 #include <QDBusConnection>
 #include <QCoreApplication>
+#include <QFileSystemWatcher>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -128,8 +129,7 @@ public:
         recovery_retry_timer_.setSingleShot(true);
         recovery_retry_timer_.setTimerType(Qt::PreciseTimer);
         connect(&recovery_retry_timer_, &QTimer::timeout, this, [this] { retry_recovery(); });
-        coverage_timer_.setInterval(100);
-        connect(&coverage_timer_, &QTimer::timeout, this, [this] { note_coverage_gone(); });
+        connect(&record_watch_, &QFileSystemWatcher::directoryChanged, this, [this] { note_coverage_gone(); });
     }
 
     bool listen()
@@ -138,6 +138,8 @@ public:
         if (dir.empty() || !prepare_directory(dir, dirfd_)) {
             return false;
         }
+        // Without inotify the record is still checked on every request.
+        (void)record_watch_.addPath(QString::fromStdString(dir.string()));
         const auto lock_path = dir / "daemon.lock";
         lock_fd_.reset(open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
         if (!lock_fd_ || flock(lock_fd_.get(), LOCK_EX | LOCK_NB) != 0) {
@@ -225,6 +227,7 @@ public slots:
     void prepare_shutdown(bool shutting_down) { prepare(shutting_down, false); }
     void session_lock()
     {
+        note_coverage_gone();
         unlock_when_ready_ = false;
         daemon_.on_lock_request();
     }
@@ -250,7 +253,6 @@ private:
         daemon_.on_child_adopted(std::chrono::seconds(age));
         watch_child(record->pid);
         record_seen_ = true;
-        coverage_timer_.start();
         return true;
     }
 
@@ -284,6 +286,7 @@ private:
 
     void prepare(bool starting, bool sleep)
     {
+        note_coverage_gone();
         const bool alive = child_alive();
         if (starting) {
             unlock_when_ready_ = false;
@@ -354,15 +357,6 @@ private:
         }
         pending_lock_clients_.push_back(client);
         unlock_when_ready_ = false;
-        // The previous locker unlocked and has not exited yet. Starting another
-        // one now would leave two children, and the old exit would look like
-        // the new lock ended.
-        if (clean_unlock_ && child_pid_ > 0) {
-            if (!lock_wait_timer_.isActive()) {
-                lock_wait_timer_.start();
-            }
-            return;
-        }
         daemon_.on_lock_request();
         if (child_pid_ <= 0 && !daemon_.covered() && !recovering_) {
             finish_lock_clients("ERR lock failed\n");
@@ -422,9 +416,7 @@ private:
         // the record is still there, the locker died and we must recover.
         adopted_ = false;
         adopted_start_ = 0;
-        std::error_code ec;
-        const bool unlocked = !std::filesystem::exists(locker_record_path(), ec) && !ec;
-        note_child_status(unlocked ? 0 : SIGKILL);
+        note_child_status(locker_record_absent() ? 0 : SIGKILL);
     }
 
     void note_child_gone()
@@ -475,9 +467,6 @@ private:
             write_locker_record(child_pid_, locked_since_epoch_);
             const auto record = read_locker_record();
             record_seen_ = record && record->pid == child_pid_;
-            if (record_seen_) {
-                coverage_timer_.start();
-            }
         }
         recovering_ = false;
         daemon_.set_recovering(false);
@@ -588,53 +577,61 @@ private:
         });
     }
 
+    // A locker removes its record once the compositor has released the lock. It
+    // can stay alive long after that, until a PAM check returns, so the end of
+    // the process is too late to end the coverage. Let it finish on its own: a
+    // signal could kill a locker that still holds the screen if something else
+    // removed the record.
     void note_coverage_gone()
     {
-        if (!record_seen_ || !daemon_.covered() || child_pid_ <= 0) {
+        if (!record_seen_ || !daemon_.covered() || child_pid_ <= 0 || !locker_record_absent()) {
             return;
         }
-        if (read_locker_record()) {
-            return;
-        }
-        // The locker removes its record only after it releases the compositor
-        // lock. It can stay alive until a PAM check finishes, and until it
-        // exits the daemon must not treat the session as still covered.
         record_seen_ = false;
-        clean_unlock_ = true;
-        recovering_ = false;
-        recovery_armed_ = false;
-        recovery_retry_timer_.stop();
+        if (!adopted_) {
+            leaving_.push_back(child_pid_);
+        }
+        adopted_ = false;
+        adopted_start_ = 0;
+        child_pid_ = -1;
+        retire_child_watch();
+        retire_ready();
+        unlock_write_fd_.reset();
+        recovery_delay_ms_ = 250;
         locked_since_epoch_ = 0;
-        daemon_.set_recovering(false);
         daemon_.on_child_exited();
-        coverage_timer_.stop();
-        kill(child_pid_, SIGTERM);
+        reap_leaving();
+    }
+
+    void reap_leaving()
+    {
+        std::erase_if(leaving_, [](pid_t pid) { return waitpid(pid, nullptr, WNOHANG) != 0; });
+        if (!leaving_.empty()) {
+            QTimer::singleShot(1000, this, [this] { reap_leaving(); });
+        }
+    }
+
+    void retire_child_watch()
+    {
+        if (child_note_ != nullptr) {
+            child_note_->setEnabled(false);
+            child_note_->deleteLater();
+            child_note_ = nullptr;
+        }
+        pidfd_.reset();
+        stop_poll_timer();
     }
 
     void note_child_status(int status)
     {
         (void)take_ready_byte();
         retire_ready();
-        coverage_timer_.stop();
         record_seen_ = false;
-        if (clean_unlock_) {
-            clean_unlock_ = false;
-            child_pid_ = -1;
-            pidfd_.reset();
-            stop_poll_timer();
-            child_ready_timer_.stop();
-            if (!pending_lock_clients_.empty()) {
-                daemon_.on_lock_request();
-                start_recovery_watch();
-            }
-            return;
-        }
         const bool was_covered = daemon_.covered();
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         const pid_t child = child_pid_;
         child_pid_ = -1;
-        pidfd_.reset();
-        stop_poll_timer();
+        retire_child_watch();
         if (!daemon_.release_pending()) {
             ready_timer_.stop();
         }
@@ -694,7 +691,7 @@ private:
 
     void watch_child(pid_t pid)
     {
-        stop_poll_timer();
+        retire_child_watch();
         child_pid_ = pid;
         int raw = static_cast<int>(syscall(SYS_pidfd_open, pid, static_cast<unsigned int>(PIDFD_NONBLOCK)));
         if (std::getenv("LATCH_FORCE_CHILD_POLL") != nullptr) {
@@ -718,12 +715,8 @@ private:
             return;
         }
         pidfd_.reset(raw);
-        auto* note = new QSocketNotifier(pidfd_.get(), QSocketNotifier::Read, this);
-        connect(note, &QSocketNotifier::activated, this, [this, note] {
-            note_child_gone();
-            note->setEnabled(false);
-            note->deleteLater();
-        });
+        child_note_ = new QSocketNotifier(pidfd_.get(), QSocketNotifier::Read, this);
+        connect(child_note_, &QSocketNotifier::activated, this, [this] { note_child_gone(); });
     }
 
     std::expected<void, std::string> save_snapshot(const Config& config)
@@ -881,22 +874,24 @@ private:
     UniqueFd pidfd_;
     QSocketNotifier* notifier_ = nullptr;
     QSocketNotifier* ready_note_ = nullptr;
+    QSocketNotifier* child_note_ = nullptr;
+    QFileSystemWatcher record_watch_;
     UniqueFd ready_fd_;
     UniqueFd unlock_write_fd_;
     QTimer ready_timer_;
     QTimer lock_wait_timer_;
     QTimer child_ready_timer_;
     QTimer recovery_retry_timer_;
-    QTimer coverage_timer_;
     QTimer* poll_timer_ = nullptr;
     std::vector<int> pending_lock_clients_;
+    // Lockers that released the screen and have not exited yet.
+    std::vector<pid_t> leaving_;
     pid_t child_pid_ = -1;
     bool already_ = false;
     bool recovering_ = false;
     bool recovery_armed_ = false;
     bool adopted_ = false;
     bool record_seen_ = false;
-    bool clean_unlock_ = false;
     unsigned long long adopted_start_ = 0;
     long long locked_since_epoch_ = 0;
     bool unlock_when_ready_ = false;

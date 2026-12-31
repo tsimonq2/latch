@@ -1152,6 +1152,42 @@ void test_unlock_fd_unlocks_without_password()
     std::filesystem::remove_all(runtime);
 }
 
+// The daemon ends the coverage when on_unlock runs, so an unlock that arrives
+// during a slow PAM check must report it before that check returns.
+void test_unlock_fd_reports_before_authentication_ends()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.start(runtime);
+    int unlock_pipe[2] = {-1, -1};
+    CHECK(pipe(unlock_pipe) == 0);
+    std::atomic<bool> auth_returned{false};
+    bool reported = false;
+    bool reported_first = false;
+    latch::SessionRequest request;
+    request.unlock_fd = unlock_pipe[0];
+    request.authenticate = [&](std::string_view) {
+        const char byte = 'u';
+        CHECK(write(unlock_pipe[1], &byte, 1) == 1);
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        auth_returned = true;
+        return latch::AuthReply{false, {}};
+    };
+    request.on_unlock = [&] {
+        reported = true;
+        reported_first = !auth_returned.load() && mock.unlocked.load();
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(auth_returned.load());
+    CHECK(reported);
+    CHECK(reported_first);
+    close(unlock_pipe[0]);
+    close(unlock_pipe[1]);
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_closed_unlock_fd_does_not_spin()
 {
     const auto runtime = make_runtime();
@@ -1224,6 +1260,7 @@ int main()
     test_unlock_protocol(2, false, 2, false);
     test_unlock_protocol(0, true, 2, false);
     test_unlock_fd_unlocks_without_password();
+    test_unlock_fd_reports_before_authentication_ends();
     test_closed_unlock_fd_does_not_spin();
     test_rejected_lock();
     if (latch_failures != 0) {

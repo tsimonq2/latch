@@ -261,6 +261,68 @@ void run_retry_chain_case()
     std::filesystem::remove_all(dir, ec);
 }
 
+bool wait_for_status(const std::string& prefix, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    std::string reply;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (latch::ask_daemon("status", reply) && reply.rfind(prefix, 0) == 0) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::fprintf(stderr, "wanted status %s, last reply %s", prefix.c_str(), reply.c_str());
+    return false;
+}
+
+// A locker can release the screen and stay alive until a PAM check returns.
+// The daemon must stop reporting the lock, leave that locker alone, and be able
+// to lock again at once.
+void run_release_case()
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "ready", 1);
+    const auto count_file = dir / "spawns";
+    setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+    const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(daemon > 0);
+    CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "OK\n");
+    const auto held = latch::read_locker_record();
+    CHECK(held.has_value());
+    const pid_t old = held ? held->pid : -1;
+    // Another process must not be able to drop this locker's record.
+    latch::clear_locker_record(getpid());
+    CHECK(latch::read_locker_record().has_value());
+    latch::clear_locker_record(old);
+    CHECK(wait_for_status("OK unlocked", std::chrono::milliseconds(1000)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(signal_child(old, 0));
+
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "OK\n");
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    CHECK(read_count(count_file) == 2);
+    const auto next = latch::read_locker_record();
+    CHECK(next.has_value() && next->pid != old);
+
+    // The old locker's exit says nothing about the new lock.
+    signal_child(old, SIGKILL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    CHECK(wait_for_status("OK locked", std::chrono::milliseconds(200)));
+    CHECK(read_count(count_file) == 2);
+    CHECK(!latch::process_start(old).has_value());
+    stop_daemon(daemon);
+    unsetenv("FAKE_LOCKER_COUNT");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -268,6 +330,10 @@ int main(int argc, char** argv)
     setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/latch-test-bus", 1);
     if (argc > 1 && std::string(argv[1]) == "retry-chain") {
         run_retry_chain_case();
+        return latch_failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "handover") {
+        run_release_case();
         return latch_failures == 0 ? 0 : 1;
     }
     run_case("ready", "OK\n", true);
@@ -823,42 +889,6 @@ int main(int argc, char** argv)
         CHECK(text.find("Running daemon") != std::string::npos);
         CHECK(text.find("Second daemon") == std::string::npos);
         stop_daemon(first);
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-    {
-        // The locker can release the screen and stay alive until PAM finishes.
-        // Once its record is gone, the daemon must not keep reporting a lock.
-        const auto dir = make_runtime_dir();
-        CHECK(!dir.empty());
-        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
-        setenv("FAKE_LOCKER_MODE", "ready", 1);
-        unsetenv("FAKE_LOCKER_COUNT");
-        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
-        CHECK(daemon > 0);
-        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
-        std::string reply;
-        CHECK(latch::ask_daemon("lock", reply));
-        CHECK(reply == "OK\n");
-        const auto held = latch::read_locker_record();
-        CHECK(held.has_value());
-        // A different process must not be able to drop this locker's record.
-        latch::clear_locker_record(getpid());
-        CHECK(latch::read_locker_record().has_value());
-        if (held) {
-            latch::clear_locker_record(held->pid);
-        }
-        bool unlocked = false;
-        for (int i = 0; i < 40 && !unlocked; ++i) {
-            unlocked = latch::ask_daemon("status", reply) && reply == "OK unlocked\n";
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        }
-        CHECK(unlocked);
-        CHECK(latch::ask_daemon("lock", reply));
-        CHECK(reply == "OK\n");
-        CHECK(latch::ask_daemon("status", reply));
-        CHECK(reply.rfind("OK locked", 0) == 0);
-        stop_daemon(daemon);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
