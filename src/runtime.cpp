@@ -719,7 +719,7 @@ private:
                 return;
             }
         } else {
-            program = usable_exe_path(std::move(program));
+            program = executable_file(std::move(program));
             if (program.empty()) {
                 std::cerr << "latch: locker executable is missing or not executable\n";
                 fail_spawn();

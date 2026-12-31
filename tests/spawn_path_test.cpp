@@ -40,6 +40,15 @@ int main()
     CHECK(chmod(not_exe.c_str(), 0644) == 0);
     CHECK(latch::usable_exe_path(not_exe.string() + " (deleted)").empty());
 
+    // A real file with that suffix, with and without a neighbour.
+    const auto odd = std::filesystem::path(dir) / "locker (deleted)";
+    std::filesystem::copy_file(exe, odd);
+    CHECK(latch::usable_exe_path(odd.string()) == odd.string());
+    CHECK(latch::executable_file(odd.string()) == odd.string());
+    CHECK(latch::executable_file(exe.string() + " (deleted)").empty());
+    CHECK(latch::usable_exe_path(dir).empty());
+    CHECK(latch::executable_file(dir).empty());
+
     std::filesystem::remove_all(dir);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
