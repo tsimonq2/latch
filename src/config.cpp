@@ -850,6 +850,14 @@ std::expected<void, std::string> write_config_snapshot(const Config& config, con
         std::filesystem::remove(temporary, ec);
         return std::unexpected("cannot write " + path.string());
     }
+    // Two files that each load can merge into one that the locker refuses, for
+    // example because of its size. Find out now, not when the screen locks.
+    LoadRequest check;
+    check.only_file = temporary;
+    if (auto readable = load_config(check); !readable) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("the merged configuration cannot be used: " + readable.error());
+    }
     std::filesystem::rename(temporary, path, ec);
     if (ec) {
         std::filesystem::remove(temporary, ec);

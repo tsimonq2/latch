@@ -109,10 +109,10 @@ public:
                 if (!next) {
                     return next;
                 }
-                current_config_ = *next;
-                if (!save_snapshot()) {
-                    return std::unexpected(std::string("cannot save validated config"));
+                if (auto saved = save_snapshot(*next); !saved) {
+                    return std::unexpected(saved.error());
                 }
+                current_config_ = *next;
                 return next;
             });
         }
@@ -142,8 +142,15 @@ public:
             already_ = static_cast<bool>(lock_fd_);
             return false;
         }
-        if (!save_snapshot()) {
-            return false;
+        if (auto saved = save_snapshot(current_config_); !saved) {
+            // Locking matters more than the looks. Keep the PAM settings.
+            std::cerr << "latch: " << saved.error() << "; the lock screen uses compiled defaults\n";
+            Config plain;
+            plain.auth = current_config_.auth;
+            if (auto fallback = save_snapshot(plain); !fallback) {
+                std::cerr << "latch: " << fallback.error() << "\n";
+                return false;
+            }
         }
         const auto path = socket_path();
         std::error_code ec;
@@ -661,14 +668,14 @@ private:
         });
     }
 
-    bool save_snapshot()
+    std::expected<void, std::string> save_snapshot(const Config& config)
     {
         const auto dir = runtime_dir();
         if (dir.empty()) {
-            return false;
+            return std::unexpected("XDG_RUNTIME_DIR is not an absolute path");
         }
         snapshot_ = dir / "validated.yaml";
-        return static_cast<bool>(write_config_snapshot(current_config_, snapshot_));
+        return write_config_snapshot(config, snapshot_);
     }
 
     void signal_child_unlock()

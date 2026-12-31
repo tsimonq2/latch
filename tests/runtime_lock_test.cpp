@@ -775,6 +775,28 @@ int main(int argc, char** argv)
         std::filesystem::remove_all(dir, ec);
     }
     {
+        // A configuration too large for the locker must not stop locking.
+        const auto dir = make_runtime_dir();
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        latch::Config huge;
+        huge.auth.pam_service = "site";
+        huge.ui.prompt.assign(140000, 'a');
+        huge.ui.fail_text.assign(140000, 'b');
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), {}, huge);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        latch::LoadRequest request;
+        request.only_file = dir / "latch" / "validated.yaml";
+        const auto snapshot = latch::load_config(request);
+        CHECK(snapshot.has_value() && snapshot->config.auth.pam_service == "site");
+        stop_daemon(daemon);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
         // A second daemon exits without replacing the running one's snapshot.
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());

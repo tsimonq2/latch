@@ -183,6 +183,24 @@ void test_errors(const fs::path& root)
     CHECK(xdg.config_dirs[0] == "/etc/xdg");
 }
 
+void test_snapshot_must_load(const fs::path& root)
+{
+    const auto path = root / "snapshot" / "validated.yaml";
+    latch::Config config;
+    config.ui.prompt = "Small";
+    CHECK(latch::write_config_snapshot(config, path).has_value());
+    // Each half fits in one file, but the merged result does not.
+    config.ui.prompt.assign(140000, 'a');
+    config.ui.fail_text.assign(140000, 'b');
+    const auto refused = latch::write_config_snapshot(config, path);
+    CHECK(!refused.has_value());
+    latch::LoadRequest request;
+    request.only_file = path;
+    const auto kept = latch::load_config(request);
+    CHECK(kept.has_value() && kept->config.ui.prompt == "Small");
+    CHECK(std::distance(fs::directory_iterator(path.parent_path()), fs::directory_iterator()) == 1);
+}
+
 void test_ineffective_keys(const fs::path& root)
 {
     latch::LoadRequest request;
@@ -241,6 +259,7 @@ int main()
     test_errors(root);
     test_fallback(root);
     test_ineffective_keys(root);
+    test_snapshot_must_load(root);
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
