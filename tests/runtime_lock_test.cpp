@@ -65,7 +65,8 @@ bool wait_for_count(const std::filesystem::path& path, int want, std::chrono::mi
     return read_count(path) >= want;
 }
 
-pid_t start_daemon(const std::filesystem::path& locker)
+pid_t start_daemon(const std::filesystem::path& locker, const std::filesystem::path& config_file = {},
+                   latch::Config config = {})
 {
     const pid_t pid = fork();
     if (pid != 0) {
@@ -87,9 +88,9 @@ pid_t start_daemon(const std::filesystem::path& locker)
     char arg0[] = "runtime_lock_test";
     char* argv[] = {arg0, nullptr};
     QCoreApplication app(argc, argv);
-    latch::Config config;
     const char* pam = std::getenv("FAKE_PAM_SERVICE");
-    const int rc = latch::run_daemon(config, {}, locker, {}, pam == nullptr ? std::string{} : std::string(pam));
+    const int rc = latch::run_daemon(config, {}, locker, config_file,
+                                    pam == nullptr ? std::string{} : std::string(pam));
     _exit(rc);
 }
 
@@ -361,6 +362,55 @@ int main(int, char**)
         CHECK(status != "OK unlocked\n");
         stop_daemon(daemon);
         unsetenv("FAKE_IGNORE_SIGCHLD");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "crash", 1);
+        const auto count_file = dir / "spawns";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        const auto args = dir / "args";
+        setenv("FAKE_LOCKER_ARGS", args.c_str(), 1);
+        const auto config_file = dir / "user.yaml";
+        {
+            std::ofstream out(config_file);
+            out << "version: 1\nui:\n  prompt: \"Snapshot me\"\n";
+        }
+        latch::LoadRequest request;
+        request.only_file = config_file;
+        auto loaded = latch::load_config(request);
+        CHECK(loaded.has_value());
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), config_file, loaded->config);
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        {
+            std::ofstream out(config_file);
+            out << "version: 1\nui:\n  nope: true\n";
+        }
+        CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(2000)));
+        std::ifstream in(args);
+        std::string text((std::istreambuf_iterator<char>(in)), {});
+        const auto snapshot = dir / "latch" / "validated.yaml";
+        CHECK(text.find(snapshot.string()) != std::string::npos);
+        CHECK(text.find(config_file.string()) == std::string::npos);
+        struct stat info {};
+        CHECK(stat(snapshot.c_str(), &info) == 0);
+        CHECK((info.st_mode & 0777) == 0600);
+        std::ifstream snap(snapshot);
+        std::string body((std::istreambuf_iterator<char>(snap)), {});
+        CHECK(body.find("Snapshot me") != std::string::npos);
+        std::string status;
+        CHECK(latch::ask_daemon("status", status));
+        CHECK(status != "OK unlocked\n");
+        stop_daemon(daemon);
+        unsetenv("FAKE_LOCKER_COUNT");
+        unsetenv("FAKE_LOCKER_ARGS");
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }

@@ -105,6 +105,9 @@ LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
 // The baseline is the next-lower layer (system over defaults, with no user file).
 std::expected<std::string, std::string> sparse_overrides(const Config& desired, const Config& baseline);
 
+// Write a complete validated config for a daemon child. Mode 0600.
+std::expected<void, std::string> write_config_snapshot(const Config& config, const std::filesystem::path& path);
+
 std::string print_config(const Loaded& loaded, bool show_origin);
 
 ResolvedOutput resolve_output(const Config& config, std::string_view output_name, bool keyboard_focused);

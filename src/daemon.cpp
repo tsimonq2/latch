@@ -299,6 +299,11 @@ bool SessionDaemon::covered() const
     return saw_ready_;
 }
 
+const Config& SessionDaemon::config() const
+{
+    return config_;
+}
+
 bool SessionDaemon::release_pending() const
 {
     return release_pending_;

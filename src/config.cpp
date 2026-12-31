@@ -8,6 +8,10 @@
 #include <fstream>
 #include <sstream>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace latch {
 namespace {
 
@@ -786,6 +790,46 @@ std::expected<std::string, std::string> sparse_overrides(const Config& desired, 
         return std::unexpected(doc.GetLastError());
     }
     return std::string(doc.c_str()) + "\n";
+}
+
+std::expected<void, std::string> write_config_snapshot(const Config& config, const std::filesystem::path& path)
+{
+    auto yaml = sparse_overrides(config, Config{});
+    if (!yaml) {
+        return std::unexpected(yaml.error());
+    }
+    const std::string body = yaml->empty() ? "version: 1\n" : *yaml;
+    const auto dir = path.parent_path();
+    std::error_code ec;
+    if (!dir.empty()) {
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            return std::unexpected(ec.message());
+        }
+    }
+    const auto pattern = (dir / (path.filename().string() + ".XXXXXX")).string();
+    std::string temporary = pattern;
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) {
+        return std::unexpected("cannot write " + path.string());
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    const auto written = write(fd, body.data(), body.size());
+    const bool synced = written == static_cast<ssize_t>(body.size()) && fsync(fd) == 0;
+    if (close(fd) != 0 || !synced) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    return {};
 }
 
 std::string print_config(const Loaded& loaded, bool show_origin)

@@ -97,9 +97,20 @@ public:
         , program_(std::move(program))
         , config_file_(std::move(config_file))
         , pam_service_(std::move(pam_service))
+        , current_config_(daemon_.config())
     {
         if (reload) {
-            daemon_.set_reload(std::move(reload));
+            daemon_.set_reload([this, reload = std::move(reload)]() -> std::expected<Config, std::string> {
+                auto next = reload();
+                if (!next) {
+                    return next;
+                }
+                current_config_ = *next;
+                if (!save_snapshot()) {
+                    return std::unexpected(std::string("cannot save validated config"));
+                }
+                return next;
+            });
         }
         ready_timer_.setSingleShot(true);
         ready_timer_.setInterval(4000);
@@ -116,6 +127,9 @@ public:
     {
         const auto dir = runtime_dir();
         if (dir.empty() || !prepare_directory(dir, dirfd_)) {
+            return false;
+        }
+        if (!save_snapshot()) {
             return false;
         }
         const auto lock_path = dir / "daemon.lock";
@@ -507,6 +521,16 @@ private:
         });
     }
 
+    bool save_snapshot()
+    {
+        const auto dir = runtime_dir();
+        if (dir.empty()) {
+            return false;
+        }
+        snapshot_ = dir / "validated.yaml";
+        return static_cast<bool>(write_config_snapshot(current_config_, snapshot_));
+    }
+
     void spawn()
     {
         if (child_pid_ > 0) {
@@ -564,7 +588,7 @@ private:
             if (pipe_fd[0] != 3) {
                 close(pipe_fd[0]);
             }
-            const char* config_arg = config_file_.empty() ? nullptr : config_file_.c_str();
+            const char* config_arg = snapshot_.empty() ? nullptr : snapshot_.c_str();
             const char* pam_arg = pam_service_.empty() ? nullptr : pam_service_.c_str();
             if (config_arg != nullptr && pam_arg != nullptr) {
                 execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--config",
@@ -617,7 +641,9 @@ private:
     SessionDaemon daemon_;
     std::filesystem::path program_;
     std::filesystem::path config_file_;
+    std::filesystem::path snapshot_;
     std::string pam_service_;
+    Config current_config_;
     UniqueFd dirfd_;
     UniqueFd lock_fd_;
     UniqueFd listen_fd_;

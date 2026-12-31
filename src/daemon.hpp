@@ -52,6 +52,7 @@ public:
     bool locked() const;
     bool covered() const;
     bool release_pending() const;
+    const Config& config() const;
 
 private:
     void spawn_if_needed();

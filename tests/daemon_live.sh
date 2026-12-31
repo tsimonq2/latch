@@ -66,6 +66,15 @@ if [ "$explicit_rc" -ne 4 ]; then
     echo "explicit missing config should exit 4" >&2
     exit 1
 fi
+printf 'version: 1\nui:\n  nope: true\n' > "$dir/bad.yaml"
+set +e
+"$latch" --config "$dir/bad.yaml" lock
+bad_rc=$?
+set -e
+if [ "$bad_rc" -ne 4 ]; then
+    echo "explicit invalid config should exit 4" >&2
+    exit 1
+fi
 set +e
 "$latch" reload >/tmp/latch-reload.out 2>/tmp/latch-reload.err
 reload_rc=$?
