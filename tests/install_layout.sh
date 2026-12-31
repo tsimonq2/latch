@@ -47,4 +47,26 @@ if [ ! -x "$stage$bindir/latch" ]; then
     exit 1
 fi
 
+# cmake --install --prefix must relocate PAM and XDG files with the binary.
+other=/usr
+if [ "$prefix" = "/usr" ]; then
+    other=/usr/local
+fi
+other_stage=$(mktemp -d)
+trap 'rm -rf "$stage" "$other_stage"' EXIT
+DESTDIR=$other_stage cmake --install "$build" --prefix "$other" >/dev/null
+if [ "$other" = "/usr" ]; then
+    other_sysconf=/etc
+else
+    other_sysconf=$other/etc
+fi
+need "$other_stage$other/bin/latch"
+need "$other_stage$other_sysconf/pam.d/latch"
+need "$other_stage$other_sysconf/xdg/latch/config.yaml"
+need "$other_stage$other_sysconf/xdg/autostart/io.github.tsimonq2.latch.desktop"
+if [ -e "$other_stage$sysconf/pam.d/latch" ] && [ "$other_sysconf" != "$sysconf" ]; then
+    echo "PAM file stayed at the configure prefix after --prefix $other" >&2
+    exit 1
+fi
+
 echo "install layout ok for prefix $prefix"

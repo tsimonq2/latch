@@ -232,13 +232,17 @@ include(GNUInstallDirs)
 
 # Prefix /usr must land PAM and XDG files in /etc. Other prefixes use the
 # GNUInstallDirs sysconfdir, which is /usr/local/etc or /etc/opt/<prefix>.
+# Resolve those destinations at install time so cmake --install --prefix
+# relocates them with the binary.
 set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}")
 if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
     set(LATCH_SYSCONFDIR "/etc")
 endif()
+set(LATCH_SYSCONFDIR_ABS "")
 set(LATCH_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
 set(LATCH_SERVICE_FILE ${CMAKE_CURRENT_BINARY_DIR}/latch.service)
 configure_file(data/latch.service.in ${LATCH_SERVICE_FILE} @ONLY)
+configure_file(cmake/latch_install.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/latch_install.cmake @ONLY)
 
 set(LATCH_SYSTEMD_USER_UNIT_DIR "" CACHE PATH "Install directory for systemd user units")
 if(NOT LATCH_SYSTEMD_USER_UNIT_DIR)
@@ -260,10 +264,7 @@ install(FILES ${LATCH_MAN5} DESTINATION ${CMAKE_INSTALL_MANDIR}/man5)
 install(FILES ${LATCH_SERVICE_FILE} DESTINATION ${LATCH_SYSTEMD_USER_UNIT_DIR})
 install(FILES data/io.github.tsimonq2.latch.desktop data/io.github.tsimonq2.latch.settings.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES data/latch-autostart.desktop DESTINATION ${LATCH_SYSCONFDIR}/xdg/autostart
-        RENAME io.github.tsimonq2.latch.desktop)
-install(FILES data/config.yaml DESTINATION ${LATCH_SYSCONFDIR}/xdg/latch)
-install(FILES data/pam/latch DESTINATION ${LATCH_SYSCONFDIR}/pam.d)
+install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/latch_install.cmake)
 
 add_test(NAME install_layout COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_layout.sh
          ${CMAKE_BINARY_DIR} ${CMAKE_INSTALL_PREFIX} ${LATCH_SYSCONFDIR}

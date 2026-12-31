@@ -1,0 +1,33 @@
+# Install PAM and XDG files from the prefix that cmake --install actually
+# uses. file(INSTALL) already honors DESTDIR. file(RENAME) does not.
+
+set(_latch_prefix "${CMAKE_INSTALL_PREFIX}")
+if(_latch_prefix STREQUAL "")
+    set(_latch_prefix "@CMAKE_INSTALL_PREFIX@")
+endif()
+if(NOT _latch_prefix STREQUAL "/" AND _latch_prefix MATCHES "/$")
+    string(REGEX REPLACE "/+$" "" _latch_prefix "${_latch_prefix}")
+endif()
+
+set(_latch_sysconf_abs "@LATCH_SYSCONFDIR_ABS@")
+if(NOT _latch_sysconf_abs STREQUAL "")
+    set(_latch_sysconf "${_latch_sysconf_abs}")
+elseif(_latch_prefix STREQUAL "/usr" OR _latch_prefix STREQUAL "/")
+    set(_latch_sysconf "/etc")
+elseif(_latch_prefix MATCHES "^/opt/.+")
+    string(REGEX REPLACE "^/opt/" "" _latch_opt "${_latch_prefix}")
+    set(_latch_sysconf "/etc/opt/${_latch_opt}")
+else()
+    set(_latch_sysconf "${_latch_prefix}/etc")
+endif()
+
+file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/pam/latch"
+     DESTINATION "${_latch_sysconf}/pam.d")
+file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/config.yaml"
+     DESTINATION "${_latch_sysconf}/xdg/latch")
+file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/latch-autostart.desktop"
+     DESTINATION "${_latch_sysconf}/xdg/autostart")
+
+set(_autostart_dir "$ENV{DESTDIR}${_latch_sysconf}/xdg/autostart")
+file(RENAME "${_autostart_dir}/latch-autostart.desktop"
+     "${_autostart_dir}/io.github.tsimonq2.latch.desktop")
