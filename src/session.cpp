@@ -511,6 +511,7 @@ void make_lock_surface(Client& client, Output& output)
 
 void unlock_now(Client& client);
 void request_notice_unlock(Client& client);
+void reset_compose(Client& client);
 
 void begin_auth(Client& client)
 {
@@ -523,6 +524,7 @@ void begin_auth(Client& client)
     client.auth_done.store(false, std::memory_order_relaxed);
     SecretBuffer secret = std::move(client.password);
     client.password.wipe();
+    reset_compose(client);
     repaint(client);
     if (client.auth_fd < 0) {
         client.auth_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);

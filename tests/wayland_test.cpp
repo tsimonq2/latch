@@ -72,6 +72,9 @@ struct Mock {
     wl_global* seat_global = nullptr;
     std::string keymap;
     std::vector<uint32_t> keys;
+    std::vector<uint32_t> retry_keys;
+    bool retry_sent = false;
+    std::atomic<int> auth_attempts{0};
     int surfaces = 0;
     std::thread thread;
     struct Tagged {
@@ -489,6 +492,16 @@ void Mock::loop()
                 delayed_lock_surface = nullptr;
             }
         }
+        if (!retry_keys.empty() && !retry_sent && !type_password && auth_attempts.load() >= 1 &&
+            keyboard != nullptr) {
+            uint32_t serial = 40;
+            for (uint32_t key : retry_keys) {
+                wl_keyboard_send_key(keyboard, serial, serial, key, WL_KEYBOARD_KEY_STATE_PRESSED);
+                wl_keyboard_send_key(keyboard, serial + 1, serial, key, WL_KEYBOARD_KEY_STATE_RELEASED);
+                serial += 2;
+            }
+            retry_sent = true;
+        }
         if (dismiss_notice && notice_painted.load() && !notice_key_sent && keyboard != nullptr) {
             wl_keyboard_send_key(keyboard, 90, 90, 57, WL_KEYBOARD_KEY_STATE_PRESSED);
             wl_keyboard_send_key(keyboard, 91, 90, 57, WL_KEYBOARD_KEY_STATE_RELEASED);
@@ -804,6 +817,44 @@ void test_dead_key_compose()
     std::filesystem::remove_all(runtime);
 }
 
+void test_auth_resets_pending_compose()
+{
+    setenv("LC_ALL", "en_US.UTF-8", 1);
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.keymap = named_keymap("us", "intl");
+    CHECK(!mock.keymap.empty());
+    // Dead acute, then Enter with the composition still pending.
+    mock.keys = {40, 28};
+    mock.retry_keys = {18, 28};
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.authenticate = [&mock](std::string_view password) {
+        const int attempt = ++mock.auth_attempts;
+        if (attempt == 1) {
+            return latch::AuthReply{false, {}};
+        }
+        return latch::AuthReply{password == "e", {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.auth_attempts.load() == 2);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_cancelled_compose_adds_nothing()
 {
     setenv("LC_ALL", "en_US.UTF-8", 1);
@@ -1026,6 +1077,7 @@ int main()
     test_failed_auth_notify_still_unlocks();
     test_long_key_utf8();
     test_dead_key_compose();
+    test_auth_resets_pending_compose();
     test_cancelled_compose_adds_nothing();
     test_seat_replacement_unlocks();
     test_expiry_notice_hold(false, false);
