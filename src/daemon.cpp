@@ -115,6 +115,11 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
             release_pending_ = true;
             return;
         }
+        if (recovering_ || locked_) {
+            release_pending_ = true;
+            spawn_if_needed();
+            return;
+        }
         locked_ = false;
         saw_ready_ = false;
         awaiting_ready_ = false;
@@ -127,6 +132,12 @@ void SessionDaemon::on_prepare(bool starting, bool child_alive, bool enabled, bo
         acquire();
     }
     if (!child_alive) {
+        if (recovering_ || locked_) {
+            if (relock && config_.logind.relock_on_resume) {
+                spawn_if_needed();
+            }
+            return;
+        }
         locked_ = false;
         saw_ready_ = false;
         awaiting_ready_ = false;

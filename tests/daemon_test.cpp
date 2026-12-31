@@ -135,6 +135,30 @@ void test_crash_respawns_and_stays_locked()
     CHECK(daemon.locked());
 }
 
+void test_cancel_keeps_recovery_locked()
+{
+    FakeLogin1 login;
+    int spawned = 0;
+    latch::Config config;
+    latch::SessionDaemon daemon(config, login, [&] { ++spawned; });
+    daemon.on_lock_request();
+    daemon.on_child_ready();
+    CHECK(daemon.on_child_crashed());
+    daemon.set_recovering(true);
+    const int before = spawned;
+    daemon.on_prepare_shutdown(false, false);
+    CHECK(daemon.locked());
+    CHECK(daemon.spawns() >= before);
+    config.logind.relock_on_resume = false;
+    latch::SessionDaemon resume(config, login, [&] { ++spawned; });
+    resume.on_lock_request();
+    resume.on_child_ready();
+    CHECK(resume.on_child_crashed());
+    resume.set_recovering(true);
+    resume.on_prepare_sleep(false, false);
+    CHECK(resume.locked());
+}
+
 void test_lock_age_survives_replacement()
 {
     FakeLogin1 login;
@@ -191,6 +215,7 @@ int main()
     test_unlock_signal_is_ignored();
     test_control_lines();
     test_crash_respawns_and_stays_locked();
+    test_cancel_keeps_recovery_locked();
     test_lock_age_survives_replacement();
     test_child_exit_unlocks();
     if (latch_failures != 0) {
