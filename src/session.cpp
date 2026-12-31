@@ -607,10 +607,10 @@ void drop_frame_callbacks(Client& client)
     client.frame_pending = 0;
 }
 
-void wait_for_present(Client& client)
+bool wait_for_present(Client& client)
 {
     if (client.display == nullptr) {
-        return;
+        return false;
     }
     drop_frame_callbacks(client);
     for (auto& output : client.outputs) {
@@ -628,7 +628,7 @@ void wait_for_present(Client& client)
     }
     if (client.frame_pending == 0) {
         drop_frame_callbacks(client);
-        return;
+        return true;
     }
     wl_display_flush(client.display);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
@@ -644,7 +644,8 @@ void wait_for_present(Client& client)
         const int ready = poll(&wait, 1, static_cast<int>(std::max<std::int64_t>(1, remain)));
         if (ready > 0 && (wait.revents & POLLIN) != 0) {
             if (wl_display_dispatch(client.display) < 0) {
-                break;
+                drop_frame_callbacks(client);
+                return false;
             }
         } else if (ready == 0) {
             break;
@@ -653,6 +654,7 @@ void wait_for_present(Client& client)
         }
     }
     drop_frame_callbacks(client);
+    return client.display != nullptr && wl_display_get_error(client.display) == 0;
 }
 
 void unlock_now(Client& client)
@@ -1284,7 +1286,16 @@ int run_session(const SessionRequest& request)
         }
         if (client.running && client.notice_unlock) {
             if (!client.notice_painted) {
-                wait_for_present(client);
+                if (!wait_for_present(client)) {
+                    if (unlock_protocol_accepted(client)) {
+                        client.machine.unlock_already_gone();
+                        client.code = 0;
+                    } else {
+                        client.code = 2;
+                    }
+                    client.running = false;
+                    break;
+                }
                 client.notice_painted = true;
                 client.notice_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             }

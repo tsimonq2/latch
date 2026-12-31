@@ -44,6 +44,7 @@ struct Mock {
     bool seat_replaced = false;
     bool drop_frames = false;
     bool dismiss_notice = false;
+    bool disconnect_during_notice = false;
     bool hotplug_during_notice = false;
     bool hotplug_done = false;
     int hotplug_waits = 0;
@@ -468,6 +469,13 @@ void Mock::loop()
         if (replace_seat && seat_replaced && keyboard != nullptr && type_password && locked_sent.load()) {
             type_secret();
         }
+        if (disconnect_during_notice && notice_painted.load() && lock_client != nullptr) {
+            const int fd = wl_client_get_fd(lock_client);
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR);
+            }
+            lock_client = nullptr;
+        }
         if (hotplug_during_notice && notice_painted.load() && !hotplug_done) {
             hotplug_done = true;
             tags.push_back(Tagged{this, &wl_output_interface, &kOutput, "HDMI-A-1", 640, 480});
@@ -883,6 +891,44 @@ void test_expiry_notice_hold(bool dismiss, bool drop_frames)
     std::filesystem::remove_all(runtime);
 }
 
+void test_notice_dispatch_failure_is_not_unlock()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.disconnect_during_notice = true;
+    mock.start(runtime);
+    bool unlocked_cb = false;
+    latch::SessionRequest request;
+    request.authenticate = [](std::string_view password) {
+        latch::AuthReply reply{password == "secret", {}};
+        if (reply.ok) {
+            reply.message = "password expired, change it after unlocking";
+        }
+        return reply;
+    };
+    request.on_unlock = [&] { unlocked_cb = true; };
+    request.paint = [&mock](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        if (paint.fail_message.find("password expired") != std::string::npos) {
+            mock.notice_painted = true;
+        }
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 2);
+    CHECK(!unlocked_cb);
+    CHECK(!mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_notice_hotplug_waits_for_configure()
 {
     const auto runtime = make_runtime();
@@ -985,6 +1031,7 @@ int main()
     test_expiry_notice_hold(false, false);
     test_expiry_notice_hold(true, false);
     test_expiry_notice_hold(false, true);
+    test_notice_dispatch_failure_is_not_unlock();
     test_notice_hotplug_waits_for_configure();
     test_unlock_protocol(0, false, 0, true);
     test_unlock_protocol(1, false, 0, true);
