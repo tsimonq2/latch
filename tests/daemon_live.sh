@@ -8,7 +8,10 @@ export XDG_RUNTIME_DIR=$dir
 export XDG_CONFIG_HOME="$dir/config"
 export XDG_CONFIG_DIRS=/nonexistent
 export HOME="$dir/home"
-mkdir -p "$dir/config/latch" "$dir/home"
+# The PAM service must exist, whatever this machine has in /etc/pam.d.
+export PAM_WRAPPER_SERVICE_DIR="$dir/pam"
+mkdir -p "$dir/config/latch" "$dir/home" "$dir/pam"
+: >"$dir/pam/latch"
 printf 'version: 1\nui:\n  nope: true\n' > "$dir/config/latch/config.yaml"
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$dir/no-bus"
 unset WAYLAND_DISPLAY || true
