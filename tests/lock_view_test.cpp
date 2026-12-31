@@ -115,7 +115,7 @@ int main(int argc, char** argv)
         const QRect fail = mapped(small.fail_label(), &small);
         if (failed && fail.height() > 0) {
             CHECK(!field.intersects(fail));
-            CHECK(bounds.contains(fail) || fail.top() >= 0);
+            CHECK(bounds.contains(fail));
         }
         CHECK(!field.intersects(mapped(small.clock_label(), &small)) || !small.clock_label()->isVisible());
     };
