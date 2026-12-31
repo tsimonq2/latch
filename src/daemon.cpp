@@ -85,7 +85,7 @@ void SessionDaemon::drop()
 
 void SessionDaemon::spawn_if_needed()
 {
-    if (saw_ready_ || awaiting_ready_) {
+    if (saw_ready_ || awaiting_ready_ || respawn_capped_) {
         return;
     }
     ++spawns_;
@@ -211,6 +211,7 @@ bool SessionDaemon::on_child_crashed()
         }
         return false;
     }
+    respawn_capped_ = false;
     crash_respawns_.push_back(now);
     return true;
 }

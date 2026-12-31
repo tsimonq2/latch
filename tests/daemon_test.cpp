@@ -159,6 +159,27 @@ void test_cancel_keeps_recovery_locked()
     CHECK(resume.locked());
 }
 
+void test_lock_request_honors_crash_budget()
+{
+    FakeLogin1 login;
+    int spawned = 0;
+    latch::Config config;
+    auto now = std::chrono::steady_clock::time_point{};
+    latch::SessionDaemon daemon(config, login, [&] { ++spawned; }, [&] { return now; });
+    daemon.on_lock_request();
+    daemon.on_child_ready();
+    for (int i = 0; i < 5; ++i) {
+        CHECK(daemon.on_child_crashed());
+        now += std::chrono::seconds(1);
+    }
+    CHECK(!daemon.on_child_crashed());
+    const int before = daemon.spawns();
+    daemon.on_lock_request();
+    daemon.on_lock_request();
+    CHECK(daemon.spawns() == before);
+    CHECK(daemon.locked());
+}
+
 void test_lock_age_survives_replacement()
 {
     FakeLogin1 login;
@@ -216,6 +237,7 @@ int main()
     test_control_lines();
     test_crash_respawns_and_stays_locked();
     test_cancel_keeps_recovery_locked();
+    test_lock_request_honors_crash_budget();
     test_lock_age_survives_replacement();
     test_child_exit_unlocks();
     if (latch_failures != 0) {
