@@ -56,6 +56,14 @@ struct Mock {
     std::unordered_set<wl_resource*> lock_wl_surfaces;
     std::unordered_set<wl_resource*> acked_wl_surfaces;
     std::unordered_map<wl_resource*, wl_resource*> lock_to_wl;
+    // The configure each lock surface has not acknowledged yet.
+    std::unordered_map<wl_resource*, uint32_t> pending_configure;
+    uint32_t next_serial = 100;
+    bool bad_ack = false;
+    bool unlock_before_locked = false;
+    int notice_frames_done = 0;
+    int notice_frames_at_unlock = 0;
+    std::string notice_text;
     int unlock_error = 0;
     bool unlock_disconnect = false;
     wl_client* lock_client = nullptr;
@@ -125,6 +133,9 @@ struct Mock {
         if (thread.joinable()) {
             thread.join();
         }
+        CHECK(!bad_ack);
+        CHECK(!unlock_before_locked);
+        CHECK(!commit_before_ack);
         if (display) {
             wl_display_destroy(display);
             display = nullptr;
@@ -135,6 +146,12 @@ struct Mock {
     void add_globals();
     void send_locked();
     void type_secret();
+    void configure(wl_resource* lock_surface)
+    {
+        const uint32_t serial = next_serial++;
+        pending_configure[lock_surface] = serial;
+        ext_session_lock_surface_v1_send_configure(lock_surface, serial, 640, 480);
+    }
 };
 
 Mock* mock_from(wl_resource* resource)
@@ -180,6 +197,9 @@ void surface_frame(wl_client* client, wl_resource* resource, uint32_t callback)
     if (done) {
         wl_callback_send_done(done, 0);
         wl_resource_destroy(done);
+        if (mock != nullptr && mock->notice_painted.load()) {
+            ++mock->notice_frames_done;
+        }
     }
 }
 void surface_region(wl_client*, wl_resource*, wl_resource*) {}
@@ -326,12 +346,20 @@ void lock_destroy(wl_client*, wl_resource* resource)
     wl_resource_destroy(resource);
 }
 
-void lock_surface_ack(wl_client*, wl_resource* resource, uint32_t)
+void lock_surface_ack(wl_client*, wl_resource* resource, uint32_t serial)
 {
     auto* mock = mock_from(resource);
     if (mock == nullptr) {
         return;
     }
+    const auto expected = mock->pending_configure.find(resource);
+    if (expected == mock->pending_configure.end() || expected->second != serial) {
+        mock->bad_ack = true;
+        wl_resource_post_error(resource, EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL,
+                               "ack of a configure that is not pending");
+        return;
+    }
+    mock->pending_configure.erase(expected);
     const auto found = mock->lock_to_wl.find(resource);
     if (found != mock->lock_to_wl.end() && found->second != nullptr) {
         mock->acked_wl_surfaces.insert(found->second);
@@ -355,13 +383,19 @@ void lock_get_surface(wl_client* client, wl_resource* resource, uint32_t id, wl_
         mock->delayed_wl_surface = wl_surface;
         return;
     }
-    ext_session_lock_surface_v1_send_configure(surface, 1, 640, 480);
+    mock->configure(surface);
 }
 
 void lock_unlock(wl_client*, wl_resource* resource)
 {
     auto* mock = mock_from(resource);
+    if (!mock->locked_sent.load()) {
+        mock->unlock_before_locked = true;
+        wl_resource_post_error(resource, EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK, "unlock before locked");
+        return;
+    }
     mock->unlocked_at = std::chrono::steady_clock::now();
+    mock->notice_frames_at_unlock = mock->notice_frames_done;
     if (mock->unlock_disconnect && mock->lock_client != nullptr) {
         mock->unlocked = false;
         const int fd = wl_client_get_fd(mock->lock_client);
@@ -497,7 +531,7 @@ void Mock::loop()
             // Give the client a turn to mishandle the unconfigured surface,
             // then send the configure the protocol requires.
             if (++hotplug_waits > 5) {
-                ext_session_lock_surface_v1_send_configure(delayed_lock_surface, 2, 640, 480);
+                configure(delayed_lock_surface);
                 delayed_lock_surface = nullptr;
             }
         }
@@ -924,6 +958,7 @@ void test_expiry_notice_hold(bool dismiss, bool drop_frames)
     request.paint = [&mock](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
         if (paint.fail_message.find("password expired") != std::string::npos && !mock.notice_painted.load()) {
             mock.notice_at = std::chrono::steady_clock::now();
+            mock.notice_text = paint.fail_message;
             mock.notice_painted = true;
         }
         for (int y = 0; y < paint.height; ++y) {
@@ -939,6 +974,11 @@ void test_expiry_notice_hold(bool dismiss, bool drop_frames)
     CHECK(latch::run_session(request) == 0);
     CHECK(mock.unlocked.load());
     CHECK(mock.notice_painted.load());
+    CHECK(mock.notice_text == "password expired, change it after unlocking");
+    if (!drop_frames) {
+        // The notice reached the screen before the compositor saw the unlock.
+        CHECK(mock.notice_frames_at_unlock > 0);
+    }
     const auto held = mock.unlocked_at - mock.notice_at;
     if (dismiss) {
         CHECK(held < std::chrono::seconds(2));
