@@ -19,6 +19,7 @@
 #include <QVBoxLayout>
 
 #include <fstream>
+#include <filesystem>
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -98,6 +99,25 @@ bool* bool_field(Config& config, std::string_view key)
         return &config.dbus.claim_screensaver;
     }
     return nullptr;
+}
+
+std::filesystem::path save_target(std::filesystem::path path)
+{
+    for (int hop = 0; hop < 16; ++hop) {
+        std::error_code ec;
+        if (!std::filesystem::is_symlink(path, ec) || ec) {
+            return path;
+        }
+        auto next = std::filesystem::read_symlink(path, ec);
+        if (ec) {
+            return path;
+        }
+        if (next.is_relative()) {
+            next = path.parent_path() / next;
+        }
+        path = next.lexically_normal();
+    }
+    return path;
 }
 
 QPushButton* color_button(const std::string& hex, QWidget* parent)
@@ -201,7 +221,7 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         return std::unexpected(yaml.error());
     }
     if (only_file_) {
-        const auto path = *only_file_;
+        const auto path = save_target(*only_file_);
         const auto dir = path.parent_path();
         std::error_code ec;
         if (!dir.empty()) {
@@ -245,7 +265,7 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         return std::unexpected(ec.message());
     }
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
-    const auto path = dir / "config.yaml";
+    const auto path = save_target(dir / "config.yaml");
     if (yaml->empty()) {
         std::filesystem::remove(path, ec);
         return {};

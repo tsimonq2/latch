@@ -93,6 +93,34 @@ int main(int argc, char** argv)
         return std::string((std::istreambuf_iterator<char>(in)), {});
     }());
 
+    const auto linked_target = root / "linked-target.yaml";
+    const auto linked = root / "linked.yaml";
+    write_file(linked_target, "version: 1\nui:\n  prompt: \"Linked\"\n");
+    fs::create_symlink(linked_target, linked);
+    latch::LoadRequest linked_request;
+    linked_request.only_file = linked;
+    auto linked_model = latch::SettingsModel::open(linked_request);
+    CHECK(linked_model.has_value());
+    linked_model->desired().ui.prompt = "Through link";
+    CHECK(linked_model->save({}).has_value());
+    CHECK(fs::is_symlink(linked));
+    std::ifstream linked_in(linked_target);
+    std::string linked_text((std::istreambuf_iterator<char>(linked_in)), {});
+    CHECK(linked_text.find("Through link") != std::string::npos);
+
+    const auto xdg_target = root / "xdg-target.yaml";
+    write_file(xdg_target, "version: 1\nui:\n  prompt: \"Xdg\"\n");
+    fs::remove(home / "latch" / "config.yaml");
+    fs::create_symlink(xdg_target, home / "latch" / "config.yaml");
+    auto xdg_model = latch::SettingsModel::open(request);
+    CHECK(xdg_model.has_value());
+    xdg_model->desired().ui.prompt = "Xdg link";
+    CHECK(xdg_model->save(home).has_value());
+    CHECK(fs::is_symlink(home / "latch" / "config.yaml"));
+    std::ifstream xdg_in(xdg_target);
+    std::string xdg_text((std::istreambuf_iterator<char>(xdg_in)), {});
+    CHECK(xdg_text.find("Xdg link") != std::string::npos);
+
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
