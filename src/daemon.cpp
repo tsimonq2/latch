@@ -172,13 +172,13 @@ void SessionDaemon::on_child_ready()
 
 void SessionDaemon::on_child_exited()
 {
-    const bool was_locked = locked_ || saw_ready_;
+    const bool was_covered = saw_ready_;
     locked_ = false;
     saw_ready_ = false;
     awaiting_ready_ = false;
     crash_respawns_.clear();
     respawn_capped_ = false;
-    if (was_locked) {
+    if (was_covered) {
         login_.set_locked(false);
     }
 }

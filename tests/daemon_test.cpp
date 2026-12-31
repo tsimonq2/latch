@@ -190,6 +190,18 @@ void test_lock_request_honors_crash_budget()
     CHECK(daemon.locked());
 }
 
+void test_failed_locker_keeps_locked_hint()
+{
+    FakeLogin1 login;
+    login.hint = true;
+    latch::Config config;
+    latch::SessionDaemon daemon(config, login, [] {});
+    daemon.on_lock_request();
+    CHECK(!daemon.covered());
+    daemon.on_child_exited();
+    CHECK(login.hint);
+}
+
 void test_lock_age_survives_replacement()
 {
     FakeLogin1 login;
@@ -248,6 +260,7 @@ int main()
     test_crash_respawns_and_stays_locked();
     test_cancel_keeps_recovery_locked();
     test_lock_request_honors_crash_budget();
+    test_failed_locker_keeps_locked_hint();
     test_lock_age_survives_replacement();
     test_child_exit_unlocks();
     if (latch_failures != 0) {
