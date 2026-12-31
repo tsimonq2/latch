@@ -43,11 +43,30 @@ timeout 15 head -c 1 "$root/ready" >"$root/ready.out" || fail "the first locker 
 [ "$(wc -c <"$root/ready.out")" -eq 1 ] || fail "the first locker never became ready"
 
 python3 "$here/fake_daemon.py" error &
-pids="$pids $!"
+fake=$!
+pids="$pids $fake"
 wait_for '[ -S "$XDG_RUNTIME_DIR/latch/control.sock" ]'
 rc=0
 timeout 15 "$latch" lock 2>"$root/second.log" || rc=$?
 [ "$rc" -eq 1 ] || fail "the second locker exited $rc, expected 1"
 grep -q 'another locker already holds the session' "$root/second.log" || fail "the refusal was not explained"
 kill -0 "$first" || fail "the first locker did not survive"
+
+# A real daemon that starts now watches the direct locker, and replaces it when
+# it dies, because the compositor stays locked.
+kill "$fake"
+wait "$fake" 2>/dev/null || true
+rm -f "$XDG_RUNTIME_DIR/latch/control.sock"
+"$latch" daemon 2>"$root/daemon.log" &
+pids="$pids $!"
+wait_for '"$latch" status 2>/dev/null | grep -q "^OK locked"'
+record=$XDG_RUNTIME_DIR/latch/locker
+[ "$(cut -d" " -f1 "$record")" = "$first" ] || fail "the daemon does not watch the direct locker"
+grep -q 'spawn locker' "$root/daemon.log" && fail "the daemon started a second locker"
+kill -9 "$first"
+wait_for '[ "$(cut -d" " -f1 "$record")" != "$first" ]'
+second=$(cut -d" " -f1 "$record")
+pids="$pids $second"
+"$latch" status | grep -q '^OK locked' || fail "the session is not covered by the replacement"
+kill -0 "$second" || fail "the replacement is not running"
 echo "sway lock ok"

@@ -164,6 +164,10 @@ void SessionDaemon::on_child_adopted(std::chrono::seconds age)
     awaiting_ready_ = false;
     recovering_ = false;
     locked_since_ = clock_() - (age.count() > 0 ? age : std::chrono::seconds(0));
+    if (release_pending_) {
+        drop();
+        release_pending_ = false;
+    }
 }
 
 void SessionDaemon::on_child_ready()

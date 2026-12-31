@@ -2,6 +2,7 @@
 #include "cli.hpp"
 #include "config.hpp"
 #include "lock_view.hpp"
+#include "locker_record.hpp"
 #include "logind.hpp"
 #include "runtime.hpp"
 #include "session.hpp"
@@ -220,12 +221,17 @@ int main(int argc, char** argv)
         painted.show_field = resolved.show_field;
         latch::render_lock_frame(colored, painted, pixels, stride);
     };
-    request.on_ready = [&login] { login.set_locked(true); };
-    request.on_unlock = [&login, config] {
-        if (const char* runtime = std::getenv("XDG_RUNTIME_DIR"); runtime != nullptr && runtime[0] == '/') {
-            std::error_code ec;
-            std::filesystem::remove(std::filesystem::path(runtime) / "latch" / "locker", ec);
+    // The daemon records the lockers it starts. A direct lock records itself,
+    // so that a daemon can watch it too.
+    const bool direct = invocation.unlock_fd < 0;
+    request.on_ready = [&login, direct] {
+        if (direct) {
+            latch::write_locker_record(getpid(), latch::epoch_seconds());
         }
+        login.set_locked(true);
+    };
+    request.on_unlock = [&login, config] {
+        latch::clear_locker_record();
         login.set_locked(false);
         if (config.logind.emit_unlock_signal) {
             login.emit_unlock();

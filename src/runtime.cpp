@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "daemon.hpp"
+#include "locker_record.hpp"
 #include "logind.hpp"
 #include "spawn_path.hpp"
 #include "unique_fd.hpp"
@@ -194,31 +195,17 @@ public:
 
     void adopt_existing()
     {
-        const auto path = runtime_dir() / "locker";
-        std::ifstream in(path);
-        pid_t pid = -1;
-        unsigned long long start = 0;
-        long long locked_at = 0;
-        const bool have_record = static_cast<bool>(in >> pid >> start >> locked_at) && pid > 0;
-        if (have_record && same_process(pid, start)) {
-            adopted_ = true;
-            adopted_start_ = start;
-            locked_since_epoch_ = locked_at;
-            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                                 std::chrono::system_clock::now().time_since_epoch())
-                                 .count();
-            const auto age = locked_at > 0 && now > locked_at ? now - locked_at : 0;
-            daemon_.on_child_adopted(std::chrono::seconds(age));
-            watch_child(pid);
+        if (adopt_recorded()) {
             return;
         }
-        if (have_record || login_.locked_hint()) {
+        const auto record = read_locker_record();
+        if (record || login_.locked_hint()) {
             // The previous locker died before this daemon started, or logind
             // still believes the session is locked. Recover it instead of
             // reporting unlocked.
             recovering_ = true;
             daemon_.set_recovering(true);
-            locked_since_epoch_ = have_record ? locked_at : 0;
+            locked_since_epoch_ = record ? record->locked_at : 0;
             daemon_.on_lock_request();
             start_recovery_watch();
         }
@@ -235,6 +222,27 @@ public slots:
     void session_unlock() { daemon_.on_unlock_signal(); }
 
 private:
+    // Watches a live locker that this daemon did not start.
+    bool adopt_recorded()
+    {
+        const auto record = read_locker_record();
+        if (!record || !same_process(record->pid, record->start)) {
+            return false;
+        }
+        adopted_ = true;
+        adopted_start_ = record->start;
+        locked_since_epoch_ = record->locked_at;
+        recovering_ = false;
+        recovery_armed_ = false;
+        recovery_delay_ms_ = 250;
+        recovery_retry_timer_.stop();
+        const long long now = epoch_seconds();
+        const long long age = record->locked_at > 0 && now > record->locked_at ? now - record->locked_at : 0;
+        daemon_.on_child_adopted(std::chrono::seconds(age));
+        watch_child(record->pid);
+        return true;
+    }
+
     bool child_alive()
     {
         if (child_pid_ <= 0) {
@@ -393,7 +401,7 @@ private:
         adopted_ = false;
         adopted_start_ = 0;
         std::error_code ec;
-        const bool unlocked = !std::filesystem::exists(runtime_dir() / "locker", ec) && !ec;
+        const bool unlocked = !std::filesystem::exists(locker_record_path(), ec) && !ec;
         note_child_status(unlocked ? 0 : SIGKILL);
     }
 
@@ -439,12 +447,10 @@ private:
     {
         daemon_.on_child_ready();
         if (locked_since_epoch_ <= 0) {
-            locked_since_epoch_ = std::chrono::duration_cast<std::chrono::seconds>(
-                                      std::chrono::system_clock::now().time_since_epoch())
-                                      .count();
+            locked_since_epoch_ = epoch_seconds();
         }
         if (child_pid_ > 0) {
-            write_locker_record(child_pid_);
+            write_locker_record(child_pid_, locked_since_epoch_);
         }
         recovering_ = false;
         daemon_.set_recovering(false);
@@ -577,9 +583,15 @@ private:
             daemon_.on_child_exited();
             return;
         }
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (code == 1 && !was_covered && adopt_recorded()) {
+            // Another latch already covers the screen, for example a direct
+            // lock. Watch that one instead of competing with it.
+            finish_lock_clients("OK\n");
+            return;
+        }
         // A locker that was killed or lost the display may have taken the
         // compositor lock before it died. The other codes prove it did not.
-        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         const bool may_hold_lock = code == -1 || code == 2;
         if (was_covered || recovering_ || may_hold_lock) {
             recovering_ = true;
@@ -647,90 +659,6 @@ private:
             note->setEnabled(false);
             note->deleteLater();
         });
-    }
-
-    static bool same_process(pid_t pid, unsigned long long start)
-    {
-        std::ifstream in(std::filesystem::path("/proc") / std::to_string(pid) / "stat");
-        std::string line;
-        if (!std::getline(in, line)) {
-            return false;
-        }
-        const auto close = line.rfind(')');
-        if (close == std::string::npos) {
-            return false;
-        }
-        std::istringstream rest(line.substr(close + 2));
-        std::string state;
-        // A pidfd becomes readable while the process is still a zombie.
-        if (!(rest >> state) || state == "Z" || state == "X") {
-            return false;
-        }
-        std::string field;
-        for (int i = 0; i < 18; ++i) {
-            if (!(rest >> field)) {
-                return false;
-            }
-        }
-        unsigned long long got = 0;
-        return (rest >> got) && got == start;
-    }
-
-    static unsigned long long process_start(pid_t pid)
-    {
-        std::ifstream in(std::filesystem::path("/proc") / std::to_string(pid) / "stat");
-        std::string line;
-        if (!std::getline(in, line)) {
-            return 0;
-        }
-        const auto close = line.rfind(')');
-        if (close == std::string::npos) {
-            return 0;
-        }
-        std::istringstream rest(line.substr(close + 2));
-        std::string field;
-        for (int i = 0; i < 19; ++i) {
-            if (!(rest >> field)) {
-                return 0;
-            }
-        }
-        unsigned long long start = 0;
-        rest >> start;
-        return start;
-    }
-
-    void write_locker_record(pid_t pid)
-    {
-        const auto dir = runtime_dir();
-        if (dir.empty()) {
-            return;
-        }
-        const auto path = dir / "locker";
-        std::string tmp = (dir / "locker.XXXXXX").string();
-        const int fd = mkstemp(tmp.data());
-        if (fd < 0) {
-            return;
-        }
-        (void)fchmod(fd, 0600);
-        const std::string body = std::to_string(pid) + " " + std::to_string(process_start(pid)) + " " +
-                                 std::to_string(locked_since_epoch_) + "\n";
-        const bool wrote = write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
-        const bool closed = close(fd) == 0;
-        std::error_code ec;
-        if (!wrote || !closed) {
-            std::filesystem::remove(tmp, ec);
-            return;
-        }
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            std::filesystem::remove(tmp, ec);
-        }
-    }
-
-    void clear_locker_record()
-    {
-        std::error_code ec;
-        std::filesystem::remove(runtime_dir() / "locker", ec);
     }
 
     bool save_snapshot()

@@ -105,6 +105,11 @@ case $mode in
         printf '\n' >&"$ready_fd"
         stay
         ;;
+    refused)
+        # The compositor says that another locker holds the session.
+        bump_count >/dev/null
+        exit 1
+        ;;
     crash-fail)
         count=$(bump_count)
         if [ "$count" -eq 1 ]; then

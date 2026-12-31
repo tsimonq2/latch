@@ -1,6 +1,7 @@
 #include "check.hpp"
 #include "config.hpp"
 #include "control.hpp"
+#include "locker_record.hpp"
 #include "runtime.hpp"
 
 #include <QCoreApplication>
@@ -730,6 +731,45 @@ int main(int argc, char** argv)
         CHECK(read_count(count_file) == 2);
         CHECK(latch::ask_daemon("status", reply));
         CHECK(reply.rfind("OK locked", 0) == 0);
+        stop_daemon(daemon);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
+        // A direct lock already covers the screen. The daemon watches it
+        // instead of retrying, and an unlock there is an unlock here.
+        const auto dir = make_runtime_dir();
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "refused", 1);
+        const auto count_file = dir / "spawns";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        const pid_t direct = fork();
+        if (direct == 0) {
+            execlp("sleep", "sleep", "60", nullptr);
+            _exit(127);
+        }
+        CHECK(direct > 0);
+        latch::write_locker_record(direct, latch::epoch_seconds() - 80);
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        CHECK(latch::ask_daemon("status", reply));
+        CHECK(reply == "OK locked 80\n" || reply == "OK locked 81\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        CHECK(read_count(count_file) == 1);
+        latch::clear_locker_record();
+        kill(direct, SIGKILL);
+        waitpid(direct, nullptr, 0);
+        bool unlocked = false;
+        for (int i = 0; i < 40 && !unlocked; ++i) {
+            unlocked = latch::ask_daemon("status", reply) && reply == "OK unlocked\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK(unlocked);
+        CHECK(read_count(count_file) == 1);
         stop_daemon(daemon);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
