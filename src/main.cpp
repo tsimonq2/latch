@@ -95,11 +95,16 @@ int main(int argc, char** argv)
             return 4;
         }
         const auto request = latch::request_from_environment(invocation.config);
-        if (!request.config_home) {
+        std::filesystem::path home;
+        if (request.only_file) {
+            home = request.config_home.value_or(std::filesystem::path{});
+        } else if (!request.config_home) {
             std::cerr << "config home is not an absolute path\n";
             return 4;
+        } else {
+            home = *request.config_home;
         }
-        latch::SettingsWindow window(std::move(*model), *request.config_home);
+        latch::SettingsWindow window(std::move(*model), home);
         window.resize(880, 640);
         window.show();
         return app.exec();

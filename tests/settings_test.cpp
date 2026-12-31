@@ -57,6 +57,39 @@ int main(int argc, char** argv)
     const QColor pixel = window.preview()->grab().toImage().pixelColor(2, 2);
     CHECK(std::abs(pixel.red() - 0x1a) <= 2);
 
+    const auto explicit_file = root / "explicit.yaml";
+    write_file(explicit_file, "version: 1\nui:\n  prompt: \"Explicit\"\n");
+    write_file(home / "latch" / "config.yaml", "version: 1\nui:\n  fail_text: \"Keep me\"\n");
+    const auto xdg_before = [&] {
+        std::ifstream in(home / "latch" / "config.yaml");
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    }();
+    latch::LoadRequest only;
+    only.only_file = explicit_file;
+    auto explicit_model = latch::SettingsModel::open(only);
+    CHECK(explicit_model.has_value());
+    CHECK(explicit_model->desired().ui.prompt == "Explicit");
+    CHECK(explicit_model->save({}).has_value());
+    CHECK(xdg_before == [&] {
+        std::ifstream in(home / "latch" / "config.yaml");
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    }());
+    explicit_model->desired().ui.prompt = "Changed";
+    CHECK(explicit_model->save({}).has_value());
+    std::ifstream explicit_in(explicit_file);
+    std::string explicit_text((std::istreambuf_iterator<char>(explicit_in)), {});
+    CHECK(explicit_text.find("Changed") != std::string::npos);
+    CHECK(xdg_before == [&] {
+        std::ifstream in(home / "latch" / "config.yaml");
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    }());
+    explicit_model->restore_system();
+    CHECK(explicit_model->save({}).has_value());
+    CHECK(xdg_before == [&] {
+        std::ifstream in(home / "latch" / "config.yaml");
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    }());
+
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

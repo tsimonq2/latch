@@ -113,9 +113,10 @@ QPushButton* color_button(const std::string& hex, QWidget* parent)
 
 } // namespace
 
-SettingsModel::SettingsModel(Config desired, Config baseline)
+SettingsModel::SettingsModel(Config desired, Config baseline, std::optional<std::filesystem::path> only_file)
     : desired_(std::move(desired))
     , baseline_(std::move(baseline))
+    , only_file_(std::move(only_file))
 {
 }
 
@@ -125,12 +126,15 @@ std::expected<SettingsModel, std::string> SettingsModel::open(LoadRequest reques
     if (!effective) {
         return std::unexpected(effective.error());
     }
+    if (request.only_file) {
+        return SettingsModel(effective->config, Config{}, request.only_file);
+    }
     request.config_home.reset();
     auto base = load_config(request);
     if (!base) {
         return std::unexpected(base.error());
     }
-    return SettingsModel(effective->config, base->config);
+    return SettingsModel(effective->config, base->config, std::nullopt);
 }
 
 Config& SettingsModel::desired()
@@ -185,12 +189,47 @@ void SettingsModel::restore_system()
 
 std::expected<void, std::string> SettingsModel::save(const std::filesystem::path& config_home) const
 {
-    if (!config_home.is_absolute()) {
-        return std::unexpected("config home must be absolute");
-    }
     const auto yaml = sparse_overrides(desired_, baseline_);
     if (!yaml) {
         return std::unexpected(yaml.error());
+    }
+    if (only_file_) {
+        const auto path = *only_file_;
+        const auto dir = path.parent_path();
+        std::error_code ec;
+        if (!dir.empty()) {
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                return std::unexpected(ec.message());
+            }
+        }
+        const std::string body = yaml->empty() ? "version: 1\n" : *yaml;
+        const auto pattern = (dir / (path.filename().string() + ".XXXXXX")).string();
+        std::string temporary = pattern;
+        const int fd = mkstemp(temporary.data());
+        if (fd < 0) {
+            return std::unexpected("cannot write " + path.string());
+        }
+        if (fchmod(fd, 0600) != 0) {
+            close(fd);
+            std::filesystem::remove(temporary, ec);
+            return std::unexpected("cannot write " + path.string());
+        }
+        const auto written = write(fd, body.data(), body.size());
+        const bool synced = written == static_cast<ssize_t>(body.size()) && fsync(fd) == 0;
+        if (close(fd) != 0 || !synced) {
+            std::filesystem::remove(temporary, ec);
+            return std::unexpected("cannot write " + path.string());
+        }
+        std::filesystem::rename(temporary, path, ec);
+        if (ec) {
+            std::filesystem::remove(temporary, ec);
+            return std::unexpected("cannot write " + path.string());
+        }
+        return {};
+    }
+    if (!config_home.is_absolute()) {
+        return std::unexpected("config home must be absolute");
     }
     const auto dir = config_home / "latch";
     std::error_code ec;

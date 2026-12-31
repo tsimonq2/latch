@@ -7,6 +7,7 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 class QTabWidget;
@@ -31,9 +32,10 @@ public:
     std::expected<void, std::string> save(const std::filesystem::path& config_home) const;
 
 private:
-    SettingsModel(Config desired, Config baseline);
+    SettingsModel(Config desired, Config baseline, std::optional<std::filesystem::path> only_file);
     Config desired_;
     Config baseline_;
+    std::optional<std::filesystem::path> only_file_;
 };
 
 class SettingsWindow : public QWidget {
