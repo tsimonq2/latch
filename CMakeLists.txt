@@ -209,6 +209,8 @@ set_tests_properties(cli_closed_ready_fd PROPERTIES WILL_FAIL TRUE)
 add_test(NAME cli_missing_pam COMMAND latch --pam-service latch-service-that-does-not-exist --require-lock lock)
 set_tests_properties(cli_missing_pam PROPERTIES WILL_FAIL TRUE)
 add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
+add_test(NAME direct_lock COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_lock.sh $<TARGET_FILE:latch>)
+set_tests_properties(direct_lock PROPERTIES TIMEOUT 60)
 add_test(NAME sleep_retry COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/sleep_retry.sh $<TARGET_FILE:latch>)
 set_tests_properties(sleep_retry PROPERTIES TIMEOUT 20)
 

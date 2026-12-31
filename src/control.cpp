@@ -149,7 +149,8 @@ bool ask_daemon(const std::string& command, std::string& reply)
         break;
     }
     close(fd);
-    return !reply.empty();
+    // A reply cut off before its newline is not an answer.
+    return reply.find('\n') != std::string::npos;
 }
 
 } // namespace latch
