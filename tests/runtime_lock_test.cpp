@@ -5,7 +5,9 @@
 
 #include <QCoreApplication>
 
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <csignal>
@@ -15,12 +17,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -81,7 +85,9 @@ pid_t start_daemon(const std::filesystem::path& locker, const std::filesystem::p
     if (std::getenv("FAKE_IGNORE_SIGCHLD") != nullptr) {
         std::signal(SIGCHLD, SIG_IGN);
     }
-    if (freopen("/dev/null", "w", stdout) == nullptr || freopen("/dev/null", "w", stderr) == nullptr) {
+    const char* log = std::getenv("FAKE_DAEMON_LOG");
+    if (freopen("/dev/null", "w", stdout) == nullptr ||
+        freopen(log == nullptr ? "/dev/null" : log, "a", stderr) == nullptr) {
         _exit(127);
     }
     int argc = 1;
@@ -175,10 +181,93 @@ void run_recovery_case(const char* mode, int want_spawns, std::chrono::milliseco
     std::filesystem::remove_all(dir, ec);
 }
 
+// Sends a lock request and leaves the reply unread.
+int send_lock(const std::filesystem::path& sock)
+{
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto text = sock.string();
+    std::memcpy(address.sun_path, text.c_str(), text.size() + 1);
+    CHECK(connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0);
+    CHECK(write(fd, "lock\n", 5) == 5);
+    return fd;
+}
+
+int count_lines(const std::filesystem::path& path, const std::string& needle)
+{
+    std::ifstream in(path);
+    int count = 0;
+    for (std::string line; std::getline(in, line);) {
+        count += line.find(needle) != std::string::npos ? 1 : 0;
+    }
+    return count;
+}
+
+// The locker crashes after its executable was removed. Lock requests during
+// that recovery each try to spawn, but only one retry may stay scheduled. The
+// crash budget is used up at once, so the next retry comes 10 seconds later:
+// one attempt from one chain, several attempts from several chains.
+void run_retry_chain_case()
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "ready", 1);
+    const auto log = dir / "daemon.log";
+    const auto pid_file = dir / "locker.pid";
+    setenv("FAKE_DAEMON_LOG", log.c_str(), 1);
+    setenv("FAKE_LOCKER_PIDFILE", pid_file.c_str(), 1);
+    setenv("FAKE_LOCKER_COUNT", (dir / "spawns").c_str(), 1);
+    const auto program = dir / "locker.sh";
+    std::filesystem::copy_file(FAKE_LOCKER_PATH, program);
+    const pid_t daemon = start_daemon(program);
+    CHECK(daemon > 0);
+    const auto sock = dir / "latch" / "control.sock";
+    CHECK(wait_for_socket(sock));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "OK\n");
+    std::filesystem::remove(program);
+    const int locker = read_count(pid_file);
+    CHECK(locker > 0);
+    const auto crashed = std::chrono::steady_clock::now();
+    if (locker > 0) {
+        CHECK(kill(locker, SIGKILL) == 0);
+    }
+    const std::string missing = "locker executable is missing";
+    std::vector<int> clients;
+    for (int i = 0; i < 6; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        clients.push_back(send_lock(sock));
+    }
+    std::this_thread::sleep_until(crashed + std::chrono::milliseconds(9000));
+    const int before = count_lines(log, missing);
+    CHECK(before >= 2);
+    std::this_thread::sleep_until(crashed + std::chrono::milliseconds(11700));
+    const int retries = count_lines(log, missing) - before;
+    if (retries != 1) {
+        std::cerr << "retries after the budget reset: " << retries << ", before: " << before << "\n";
+    }
+    CHECK(retries == 1);
+    CHECK(latch::ask_daemon("status", reply));
+    CHECK(reply == "OK recovering\n");
+    for (const int fd : clients) {
+        close(fd);
+    }
+    stop_daemon(daemon);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
-int main(int, char**)
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string(argv[1]) == "retry-chain") {
+        run_retry_chain_case();
+        return latch_failures == 0 ? 0 : 1;
+    }
     run_case("ready", "OK\n", true);
     {
         const auto dir = make_runtime_dir();

@@ -124,6 +124,9 @@ public:
         child_ready_timer_.setSingleShot(true);
         child_ready_timer_.setInterval(kLockReadyTimeoutMs);
         connect(&child_ready_timer_, &QTimer::timeout, this, [this] { on_child_ready_timeout(); });
+        recovery_retry_timer_.setSingleShot(true);
+        recovery_retry_timer_.setTimerType(Qt::PreciseTimer);
+        connect(&recovery_retry_timer_, &QTimer::timeout, this, [this] { retry_recovery(); });
     }
 
     bool listen()
@@ -483,7 +486,7 @@ private:
         }
         if (!recovery_armed_) {
             if (!daemon_.on_child_crashed()) {
-                schedule_recovery_retry(10000);
+                schedule_recovery_retry(kBudgetRetryMs);
                 return;
             }
             recovery_armed_ = true;
@@ -495,7 +498,11 @@ private:
 
     void schedule_recovery_retry(int delay_ms)
     {
-        QTimer::singleShot(delay_ms, this, [this] { retry_recovery(); });
+        // One retry chain. A lock request that fails again while a retry is
+        // already waiting must not start a second one.
+        if (!recovery_retry_timer_.isActive()) {
+            recovery_retry_timer_.start(delay_ms);
+        }
     }
 
     void fail_spawn()
@@ -515,7 +522,7 @@ private:
                 schedule_recovery_retry(delay);
             } else {
                 recovery_armed_ = false;
-                schedule_recovery_retry(10000);
+                schedule_recovery_retry(kBudgetRetryMs);
             }
             return;
         }
@@ -580,7 +587,7 @@ private:
                 start_recovery_watch();
             } else {
                 recovery_armed_ = false;
-                schedule_recovery_retry(10000);
+                schedule_recovery_retry(kBudgetRetryMs);
             }
             return;
         }
@@ -612,7 +619,7 @@ private:
                 start_recovery_watch();
             } else {
                 recovery_armed_ = false;
-                schedule_recovery_retry(10000);
+                schedule_recovery_retry(kBudgetRetryMs);
             }
             return;
         }
@@ -898,6 +905,7 @@ private:
     QTimer ready_timer_;
     QTimer lock_wait_timer_;
     QTimer child_ready_timer_;
+    QTimer recovery_retry_timer_;
     QTimer* poll_timer_ = nullptr;
     std::vector<int> pending_lock_clients_;
     pid_t child_pid_ = -1;
@@ -911,6 +919,10 @@ private:
     bool unlock_when_ready_ = false;
     int recovery_delay_ms_ = 250;
     static constexpr int kLockReadyTimeoutMs = 5000;
+    // Longer than the 10 second crash window. A retry inside that window is
+    // refused and would leave the user without an unlock screen for another
+    // full wait.
+    static constexpr int kBudgetRetryMs = 10250;
 };
 
 } // namespace

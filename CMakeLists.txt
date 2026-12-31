@@ -230,6 +230,8 @@ add_test(NAME unlock_signal COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/unlock_
 set_tests_properties(unlock_signal PROPERTIES TIMEOUT 45)
 add_test(NAME runtime_lock COMMAND runtime_lock_test)
 set_tests_properties(runtime_lock PROPERTIES TIMEOUT 70)
+add_test(NAME recovery_retry COMMAND runtime_lock_test retry-chain)
+set_tests_properties(recovery_retry PROPERTIES TIMEOUT 40)
 set_tests_properties(cli_config PROPERTIES
     PASS_REGULAR_EXPRESSION "ui\\.prompt=Password"
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
