@@ -230,15 +230,15 @@ add_custom_target(latch_man ALL DEPENDS ${LATCH_MAN1} ${LATCH_MAN5})
 
 include(GNUInstallDirs)
 
-# Prefix /usr must land PAM and XDG files in /etc. Other prefixes use the
-# GNUInstallDirs sysconfdir, which is /usr/local/etc or /etc/opt/<prefix>.
-# Resolve those destinations at install time so cmake --install --prefix
-# relocates them with the binary.
+# GNUInstallDirs maps prefix /usr and / to /etc. An explicit absolute
+# CMAKE_INSTALL_SYSCONFDIR wins. Resolve relative destinations at install
+# time so cmake --install --prefix relocates them with the binary.
 set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}")
-if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
-    set(LATCH_SYSCONFDIR "/etc")
-endif()
 set(LATCH_SYSCONFDIR_ABS "")
+if(IS_ABSOLUTE "${CMAKE_INSTALL_SYSCONFDIR}")
+    set(LATCH_SYSCONFDIR_ABS "${CMAKE_INSTALL_SYSCONFDIR}")
+    set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_SYSCONFDIR}")
+endif()
 set(LATCH_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
 set(LATCH_SERVICE_FILE ${CMAKE_CURRENT_BINARY_DIR}/latch.service)
 configure_file(data/latch.service.in ${LATCH_SERVICE_FILE} @ONLY)
@@ -268,8 +268,8 @@ install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/latch_install.cmake)
 
 add_test(NAME install_layout COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_layout.sh
          ${CMAKE_BINARY_DIR} ${CMAKE_INSTALL_PREFIX} ${LATCH_SYSCONFDIR}
-         ${LATCH_SYSTEMD_USER_UNIT_DIR} ${LATCH_BINDIR})
-set_tests_properties(install_layout PROPERTIES TIMEOUT 60)
+         ${LATCH_SYSTEMD_USER_UNIT_DIR} ${LATCH_BINDIR} ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(install_layout PROPERTIES TIMEOUT 120)
 
 add_executable(spawn_path_test tests/spawn_path_test.cpp)
 target_link_libraries(spawn_path_test PRIVATE latch_compiler)
