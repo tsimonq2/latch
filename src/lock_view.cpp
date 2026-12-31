@@ -208,31 +208,57 @@ void LockView::apply_fonts()
 
 void LockView::relayout()
 {
-    const int width = this->width();
-    const int height = this->height();
-    const int column_width = std::min(420, std::max(120, width - 48));
-    const int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
+    const int width = std::max(1, this->width());
+    const int height = std::max(1, this->height());
+    int column_width = width;
+    if (width > 48) {
+        column_width = std::min(420, width - 48);
+    }
+    column_width = std::clamp(column_width, 1, width);
+
+    int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
     constexpr int date_px = 16;
-    constexpr int field_h = 44;
-    int fail_h = 20;
+    int field_h = 44;
+    constexpr int caps_h = 18;
+    constexpr int caps_gap = 24;
+    const int caps_top = std::max(0, height - caps_gap - caps_h);
+    if (field_h > height) {
+        field_h = height;
+    }
+
+    const int full_above = clock_px + 8 + date_px + 36;
+    const bool show_clock = height >= full_above + field_h + caps_gap + caps_h;
+    clock_->setVisible(show_clock);
+    date_->setVisible(show_clock);
+    if (!show_clock) {
+        clock_px = 0;
+    }
+    const int field_y = show_clock ? full_above : 0;
+
+    int fail_h = 0;
     if (!fail_->text().isEmpty()) {
         fail_->setGeometry(0, 0, column_width, 20);
         fail_h = std::max(20, fail_->heightForWidth(column_width));
     }
-    const int field_y = clock_px + 8 + date_px + 36;
+
+    int block_h = field_y + field_h + (fail_h > 0 ? 8 + fail_h : 0);
+    int y = std::max(0, (std::min(height, caps_top) - block_h) / 2);
+    if (y + field_y + field_h > height) {
+        y = std::max(0, height - field_y - field_h);
+    }
+    const int fail_top = y + field_y + field_h + 8;
+    if (fail_h > 0) {
+        fail_h = std::max(0, std::min(fail_h, caps_top - fail_top));
+    }
+    const int column_height = field_y + field_h + (fail_h > 0 ? 8 + fail_h : 0);
     const int x = std::max(0, (width - column_width) / 2);
-    int y = static_cast<int>(height * 0.46) - (clock_px + 8 + date_px + 36 + field_h + 8 + 20) / 2;
-    y = std::max(24, y);
-    const int max_fail = std::max(20, height - y - field_y - field_h - 8 - 42);
-    fail_h = std::min(fail_h, max_fail);
-    const int column_height = field_y + field_h + 8 + fail_h;
-    column_->setGeometry(x, y, column_width, column_height);
+    column_->setGeometry(x, y, column_width, std::max(field_h, column_height));
     clock_->setGeometry(0, 0, column_width, clock_px);
-    date_->setGeometry(0, clock_px + 8, column_width, date_px);
+    date_->setGeometry(0, show_clock ? clock_px + 8 : 0, column_width, show_clock ? date_px : 0);
     field_->setGeometry(0, field_y, column_width, field_h);
     other_->setGeometry(0, field_y, column_width, field_h);
     fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
-    caps_->setGeometry(x, std::max(0, height - 24 - 18), column_width, 18);
+    caps_->setGeometry(x, caps_top, column_width, caps_h);
     apply_fonts();
 }
 

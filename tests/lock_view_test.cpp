@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
+#include <QRect>
 
 #include <algorithm>
 #include <cstdlib>
@@ -91,6 +92,36 @@ int main(int argc, char** argv)
     CHECK(span_1080.second <= 1180);
     const int center_1080 = (span_1080.first + span_1080.second) / 2;
     CHECK(std::abs(center_1080 - 960) <= 8);
+
+    auto mapped = [](QWidget* child, QWidget* root) {
+        const QPoint top = child->mapTo(root, QPoint(0, 0));
+        return QRect(top, child->size());
+    };
+    auto check_fit = [&](int width, int height, bool failed) {
+        latch::LockView small;
+        small.resize(width, height);
+        small.apply(config, true);
+        if (failed) {
+            small.set_failed(true,
+                             "This account is locked. Contact the administrator and wait fifteen "
+                             "minutes before trying the password again.");
+        }
+        small.set_caps_lock(true);
+        const QRect bounds(0, 0, width, height);
+        const QRect field = mapped(small.password_field(), &small);
+        CHECK(bounds.contains(field));
+        CHECK(field.width() > 0);
+        CHECK(field.height() > 0);
+        const QRect fail = mapped(small.fail_label(), &small);
+        if (failed && fail.height() > 0) {
+            CHECK(!field.intersects(fail));
+            CHECK(bounds.contains(fail) || fail.top() >= 0);
+        }
+        CHECK(!field.intersects(mapped(small.clock_label(), &small)) || !small.clock_label()->isVisible());
+    };
+    check_fit(200, 120, false);
+    check_fit(360, 240, true);
+    check_fit(800, 600, true);
 
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
