@@ -732,6 +732,7 @@ int main(int argc, char** argv)
         CHECK(latch::ask_daemon("status", reply));
         CHECK(reply.rfind("OK locked", 0) == 0);
         stop_daemon(daemon);
+        unsetenv("FAKE_LOCKER_COUNT");
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
@@ -771,6 +772,7 @@ int main(int argc, char** argv)
         CHECK(unlocked);
         CHECK(read_count(count_file) == 1);
         stop_daemon(daemon);
+        unsetenv("FAKE_LOCKER_COUNT");
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
@@ -779,6 +781,7 @@ int main(int argc, char** argv)
         const auto dir = make_runtime_dir();
         setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
         setenv("FAKE_LOCKER_MODE", "ready", 1);
+        unsetenv("FAKE_LOCKER_COUNT");
         latch::Config huge;
         huge.auth.pam_service = "site";
         huge.ui.prompt.assign(140000, 'a');
@@ -802,6 +805,7 @@ int main(int argc, char** argv)
         CHECK(!dir.empty());
         setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
         setenv("FAKE_LOCKER_MODE", "ready", 1);
+        unsetenv("FAKE_LOCKER_COUNT");
         latch::Config running;
         running.ui.prompt = "Running daemon";
         const pid_t first = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), {}, running);
