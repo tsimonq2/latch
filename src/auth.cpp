@@ -25,6 +25,15 @@ struct Conversation {
     std::string info_msg;
 };
 
+void lower_ascii(std::string& text)
+{
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+}
+
 bool pam_conf_has_service(const std::filesystem::path& path, std::string_view service)
 {
     std::ifstream in(path);
@@ -35,7 +44,8 @@ bool pam_conf_has_service(const std::filesystem::path& path, std::string_view se
             continue;
         }
         const auto end = line.find_first_of(" \t", start);
-        const auto name = line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        auto name = line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        lower_ascii(name);
         if (name == service) {
             return true;
         }
@@ -220,7 +230,10 @@ bool pam_service_present_at(std::string_view service, std::string_view wrapper_d
     if (!valid_pam_service_name(service)) {
         return false;
     }
-    const std::filesystem::path name{std::string(service)};
+    // pam_start() lowercases the service name before it looks for the file.
+    std::string folded(service);
+    lower_ascii(folded);
+    const std::filesystem::path name{folded};
     const auto present = [](const std::filesystem::path& path) {
         std::error_code ec;
         return std::filesystem::exists(path, ec) && !ec;
@@ -232,7 +245,7 @@ bool pam_service_present_at(std::string_view service, std::string_view wrapper_d
         (!pam_lib.empty() && present(std::filesystem::path(pam_lib) / name))) {
         return true;
     }
-    return !pam_conf.empty() && pam_conf_has_service(pam_conf, service);
+    return !pam_conf.empty() && pam_conf_has_service(pam_conf, folded);
 }
 
 bool pam_service_present(std::string_view service)

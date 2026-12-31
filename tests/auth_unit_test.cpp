@@ -128,6 +128,8 @@ int main()
                                         pam_conf.string()));
     CHECK(!latch::pam_service_present_at("missing-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
                                          pam_conf.string()));
+    CHECK(latch::pam_service_present_at("ETC-Svc", "", pam_d.string(), "", ""));
+    CHECK(latch::pam_service_present_at("Conf-SVC", "", "", "", pam_conf.string()));
     CHECK(!latch::pam_service_present_at("wrap-svc", "", pam_d.string(), pam_lib.string(), pam_conf.string()));
     std::filesystem::remove_all(root);
 
