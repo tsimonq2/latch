@@ -417,6 +417,37 @@ int main(int, char**)
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        kill(daemon, SIGKILL);
+        int status = 0;
+        waitpid(daemon, &status, 0);
+        const pid_t restarted = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(restarted > 0);
+        bool answered = false;
+        std::string status_reply;
+        for (int i = 0; i < 50; ++i) {
+            if (latch::ask_daemon("status", status_reply)) {
+                answered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(answered);
+        CHECK(status_reply != "OK unlocked\n");
+        stop_daemon(restarted);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
         return 1;

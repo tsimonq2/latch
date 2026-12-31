@@ -27,7 +27,9 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -186,6 +188,27 @@ public:
     }
 
     bool already() const { return already_; }
+
+    void adopt_existing()
+    {
+        const auto path = runtime_dir() / "locker";
+        std::ifstream in(path);
+        pid_t pid = -1;
+        unsigned long long start = 0;
+        long long locked_for = 0;
+        if (!(in >> pid >> start >> locked_for) || pid <= 0) {
+            return;
+        }
+        if (!same_process(pid, start)) {
+            if (locked_for > 0) {
+                daemon_.on_lock_request();
+            }
+            return;
+        }
+        watch_child(pid);
+        daemon_.on_lock_request();
+        daemon_.on_child_ready();
+    }
 
 public slots:
     void prepare_sleep(bool sleeping) { prepare(sleeping, true); }
@@ -472,6 +495,7 @@ private:
             recovering_ = false;
             recovery_armed_ = false;
             recovery_delay_ms_ = 250;
+            clear_locker_record();
             daemon_.on_child_exited();
             return;
         }
@@ -556,6 +580,65 @@ private:
             note->setEnabled(false);
             note->deleteLater();
         });
+    }
+
+    static bool same_process(pid_t pid, unsigned long long start)
+    {
+        std::ifstream in(std::filesystem::path("/proc") / std::to_string(pid) / "stat");
+        std::string line;
+        if (!std::getline(in, line)) {
+            return false;
+        }
+        const auto close = line.rfind(')');
+        if (close == std::string::npos) {
+            return false;
+        }
+        std::istringstream rest(line.substr(close + 2));
+        std::string field;
+        for (int i = 0; i < 19; ++i) {
+            if (!(rest >> field)) {
+                return false;
+            }
+        }
+        unsigned long long got = 0;
+        return (rest >> got) && got == start;
+    }
+
+    static unsigned long long process_start(pid_t pid)
+    {
+        std::ifstream in(std::filesystem::path("/proc") / std::to_string(pid) / "stat");
+        std::string line;
+        if (!std::getline(in, line)) {
+            return 0;
+        }
+        const auto close = line.rfind(')');
+        if (close == std::string::npos) {
+            return 0;
+        }
+        std::istringstream rest(line.substr(close + 2));
+        std::string field;
+        for (int i = 0; i < 19; ++i) {
+            if (!(rest >> field)) {
+                return 0;
+            }
+        }
+        unsigned long long start = 0;
+        rest >> start;
+        return start;
+    }
+
+    void write_locker_record(pid_t pid)
+    {
+        const auto path = runtime_dir() / "locker";
+        std::ofstream out(path, std::ios::trunc);
+        out << pid << ' ' << process_start(pid) << " 1\n";
+        std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    }
+
+    void clear_locker_record()
+    {
+        std::error_code ec;
+        std::filesystem::remove(runtime_dir() / "locker", ec);
     }
 
     bool save_snapshot()
@@ -679,6 +762,7 @@ private:
         close(pipe_fd[1]);
         std::cerr << "latch: spawn locker\n";
         watch_child(pid);
+        write_locker_record(pid);
         ready_fd_.reset(pipe_fd[0]);
         ready_note_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);
         connect(ready_note_, &QSocketNotifier::activated, this, [this] {
@@ -751,6 +835,7 @@ int run_daemon(const Config& config, std::function<std::expected<Config, std::st
     if (!loop.listen()) {
         return loop.already() ? 0 : 4;
     }
+    loop.adopt_existing();
     return QCoreApplication::instance()->exec();
 }
 
