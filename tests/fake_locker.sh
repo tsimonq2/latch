@@ -84,6 +84,10 @@ case $mode in
     hang)
         stay
         ;;
+    close-ready)
+        eval "exec ${ready_fd}>&-"
+        stay
+        ;;
     hang-then-ready)
         count=$(bump_count)
         if [ "$count" -eq 1 ]; then

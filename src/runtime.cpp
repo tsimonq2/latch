@@ -567,20 +567,10 @@ private:
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 return;
             }
-            const pid_t dying = child_pid_;
+            // The locker closed the ready pipe without becoming ready, or the
+            // pipe failed. Drop the channel and let the child watcher reap it.
+            retire_ready();
             note_child_gone();
-            if (dying > 0 && child_pid_ == dying) {
-                int status = 0;
-                pid_t got = 0;
-                do {
-                    got = waitpid(dying, &status, 0);
-                } while (got < 0 && errno == EINTR);
-                if (got == dying) {
-                    note_child_status(status);
-                } else if (got < 0 && errno == ECHILD) {
-                    note_child_lost();
-                }
-            }
         });
         start_recovery_watch();
     }

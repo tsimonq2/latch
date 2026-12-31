@@ -183,6 +183,24 @@ int main(int, char**)
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());
         setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "close-ready", 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string lock_reply;
+        const bool talked = latch::ask_daemon("lock", lock_reply);
+        CHECK(talked);
+        std::string status;
+        CHECK(latch::ask_daemon("status", status));
+        CHECK(!status.empty());
+        stop_daemon(daemon);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
         setenv("FAKE_LOCKER_MODE", "hang-then-ready", 1);
         const auto count_file = dir / "spawns";
         setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
