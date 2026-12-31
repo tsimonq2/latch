@@ -308,3 +308,20 @@ target_link_libraries(config_test PRIVATE latch_config)
 target_include_directories(config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 latch_warnings(config_test)
 add_test(NAME config COMMAND config_test)
+
+# No test may reach the host's compositor, latch daemon, config or logind, and
+# none may run forever. A test that needs one of them starts its own and
+# overrides these values.
+get_property(LATCH_TESTS DIRECTORY PROPERTY TESTS)
+foreach(test IN LISTS LATCH_TESTS)
+    set_property(TEST ${test} APPEND PROPERTY ENVIRONMENT
+        "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/latch-test-bus"
+        "HOME=/nonexistent" "XDG_CONFIG_HOME=/nonexistent" "XDG_CONFIG_DIRS=/nonexistent"
+        "XDG_RUNTIME_DIR=/nonexistent")
+    set_property(TEST ${test} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "WAYLAND_DISPLAY=unset:" "WAYLAND_SOCKET=unset:" "DISPLAY=unset:")
+    get_test_property(${test} TIMEOUT LATCH_TEST_TIMEOUT)
+    if(NOT LATCH_TEST_TIMEOUT)
+        set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+    endif()
+endforeach()

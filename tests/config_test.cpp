@@ -12,9 +12,7 @@ namespace {
 
 fs::path make_tree()
 {
-    const auto root = fs::temp_directory_path() / "latch-config-test";
-    fs::remove_all(root);
-    fs::create_directories(root);
+    const auto root = make_temp_dir("latch-config-test");
     return root;
 }
 

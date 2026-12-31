@@ -10,8 +10,9 @@ export XDG_CONFIG_DIRS=/nonexistent
 export HOME="$dir/home"
 mkdir -p "$dir/config/latch" "$dir/home"
 printf 'version: 1\nui:\n  nope: true\n' > "$dir/config/latch/config.yaml"
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$dir/no-bus"
 unset WAYLAND_DISPLAY || true
-"$latch" daemon >/tmp/latch-daemon-live.out 2>&1 &
+"$latch" daemon >"$dir/daemon-live.out" 2>&1 &
 pid=$!
 cleanup() {
     kill "$pid" 2>/dev/null || true
@@ -22,7 +23,7 @@ trap cleanup EXIT
 ready=0
 i=0
 while [ "$i" -lt 50 ]; do
-    if "$latch" status >/tmp/latch-status.out 2>/tmp/latch-status.err; then
+    if "$latch" status >"$dir/status.out" 2>"$dir/status.err"; then
         ready=1
         break
     fi
@@ -31,31 +32,31 @@ while [ "$i" -lt 50 ]; do
 done
 if [ "$ready" -ne 1 ]; then
     echo "daemon did not answer" >&2
-    cat /tmp/latch-daemon-live.out >&2 || true
+    cat "$dir/daemon-live.out" >&2 || true
     exit 1
 fi
-grep -q 'OK unlocked' /tmp/latch-status.out
+grep -q 'OK unlocked' "$dir/status.out"
 if "$latch" lock; then
     echo "lock succeeded before the screen was covered" >&2
     exit 1
 fi
 sleep 0.4
-"$latch" status > /tmp/latch-status.out
-grep -q 'OK unlocked' /tmp/latch-status.out
+"$latch" status > "$dir/status.out"
+grep -q 'OK unlocked' "$dir/status.out"
 mode=$(stat -c %a "$dir/latch/control.sock")
 if [ "$mode" != "600" ]; then
     echo "socket mode is $mode" >&2
     exit 1
 fi
-"$latch" status > /tmp/latch-status.out
-grep -q 'OK unlocked' /tmp/latch-status.out
+"$latch" status > "$dir/status.out"
+grep -q 'OK unlocked' "$dir/status.out"
 set +e
-"$latch" lock >/tmp/latch-lock.out 2>/tmp/latch-lock.err
+"$latch" lock >"$dir/lock.out" 2>"$dir/lock.err"
 lock_rc=$?
 set -e
 if [ "$lock_rc" -eq 4 ]; then
     echo "broken user config stopped locking" >&2
-    cat /tmp/latch-lock.err >&2
+    cat "$dir/lock.err" >&2
     exit 1
 fi
 set +e
@@ -76,12 +77,12 @@ if [ "$bad_rc" -ne 4 ]; then
     exit 1
 fi
 set +e
-"$latch" reload >/tmp/latch-reload.out 2>/tmp/latch-reload.err
+"$latch" reload >"$dir/reload.out" 2>"$dir/reload.err"
 reload_rc=$?
 set -e
 if [ "$reload_rc" -ne 1 ]; then
     echo "reload of a broken config should exit 1" >&2
-    cat /tmp/latch-reload.out /tmp/latch-reload.err >&2
+    cat "$dir/reload.out" "$dir/reload.err" >&2
     exit 1
 fi
 

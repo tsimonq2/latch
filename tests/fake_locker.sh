@@ -27,7 +27,7 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-count_file=${FAKE_LOCKER_COUNT:-/tmp/latch-fake-locker-count}
+count_file=${FAKE_LOCKER_COUNT:-$XDG_RUNTIME_DIR/fake-locker-count}
 bump_count() {
     count=0
     if [ -f "$count_file" ]; then

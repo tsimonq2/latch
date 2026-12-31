@@ -29,9 +29,9 @@ void write_file(const fs::path& path, std::string_view text)
 int main(int argc, char** argv)
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    qputenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/latch-test-bus");
     QApplication app(argc, argv);
-    const auto root = fs::temp_directory_path() / "latch-settings-test";
-    fs::remove_all(root);
+    const auto root = make_temp_dir("latch-settings-test");
     const auto system = root / "system";
     const auto home = root / "home";
     write_file(system / "latch" / "config.yaml",

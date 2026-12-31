@@ -264,6 +264,7 @@ void run_retry_chain_case()
 
 int main(int argc, char** argv)
 {
+    setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/latch-test-bus", 1);
     if (argc > 1 && std::string(argv[1]) == "retry-chain") {
         run_retry_chain_case();
         return latch_failures == 0 ? 0 : 1;

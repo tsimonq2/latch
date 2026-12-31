@@ -99,7 +99,9 @@ struct Mock {
         setenv("WAYLAND_DISPLAY", "wayland-latch", 1);
         if (keymap.empty()) {
             xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-            xkb_keymap* map = xkb_keymap_new_from_names(context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+            // The key codes below are for a US layout, whatever the host uses.
+            const xkb_rule_names names{"evdev", "pc105", "us", "", ""};
+            xkb_keymap* map = xkb_keymap_new_from_names(context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
             if (map) {
                 char* text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
                 if (text) {
@@ -519,11 +521,7 @@ void Mock::loop()
 
 std::filesystem::path make_runtime()
 {
-    auto path = std::filesystem::temp_directory_path() / "latch-runtime";
-    std::filesystem::remove_all(path);
-    std::filesystem::create_directories(path);
-    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
-    return path;
+    return make_temp_dir("latch-wayland-test");
 }
 
 void test_round_trip(bool immediate, bool expiry_notice = false)

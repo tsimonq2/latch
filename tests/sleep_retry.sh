@@ -3,7 +3,11 @@
 set -eu
 latch=$1
 root=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$root"' EXIT
+bus_pid=
+daemon_pid=
+login_pid=
+trap 'kill $daemon_pid $login_pid $bus_pid 2>/dev/null || true; rm -rf "$root"' EXIT
+unset WAYLAND_DISPLAY || true
 
 export XDG_RUNTIME_DIR="$root/run"
 export XDG_CONFIG_HOME="$root/config"
@@ -13,7 +17,14 @@ mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CONFIG_DIRS" "$HOME"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 dbus_socket="$root/bus"
-dbus-daemon --session --fork --address="unix:path=$dbus_socket" --print-address=1 >"$root/bus-address"
+dbus-daemon --session --nofork --address="unix:path=$dbus_socket" >"$root/bus.log" 2>&1 &
+bus_pid=$!
+i=0
+until [ -S "$dbus_socket" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || { echo "private bus did not start" >&2; exit 1; }
+    sleep 0.05
+done
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$dbus_socket"
 export LATCH_INHIBIT_FD_FILE="$root/inhibit-fd"
 export LATCH_SLEEP_TRIGGER="$root/sleep"

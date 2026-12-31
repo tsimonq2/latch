@@ -103,8 +103,7 @@ int main()
     const std::string too_long(256, 'a');
     CHECK(latch::valid_pam_service_name(too_long));
     CHECK(!latch::pam_service_present(too_long));
-    const auto root = std::filesystem::temp_directory_path() / "latch-auth-unit-pam";
-    std::filesystem::remove_all(root);
+    const auto root = make_temp_dir("latch-auth-unit-pam");
     const auto wrapper = root / "wrapper";
     const auto pam_d = root / "pam.d";
     const auto pam_lib = root / "lib-pam.d";
