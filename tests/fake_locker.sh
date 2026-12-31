@@ -97,6 +97,14 @@ case $mode in
         fi
         stay
         ;;
+    killed-first)
+        # Dies before it is ready, as a locker that crashes while it paints.
+        if [ "$(bump_count)" -eq 1 ]; then
+            kill -9 "$$"
+        fi
+        printf '\n' >&"$ready_fd"
+        stay
+        ;;
     crash-fail)
         count=$(bump_count)
         if [ "$count" -eq 1 ]; then

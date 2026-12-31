@@ -714,6 +714,27 @@ int main(int argc, char** argv)
         std::filesystem::remove_all(dir, ec);
     }
     {
+        // A locker killed before it was ready may already hold the compositor
+        // lock, so the daemon has to replace it.
+        const auto dir = make_runtime_dir();
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "killed-first", 1);
+        const auto count_file = dir / "spawns";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        CHECK(read_count(count_file) == 2);
+        CHECK(latch::ask_daemon("status", reply));
+        CHECK(reply.rfind("OK locked", 0) == 0);
+        stop_daemon(daemon);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    {
         // A second daemon exits without replacing the running one's snapshot.
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());

@@ -540,7 +540,6 @@ private:
             return;
         }
         const pid_t dying = child_pid_;
-        retiring_ = true;
         // The daemon cannot prove the child never acquired the compositor
         // lock. Keep the session locked and recover after this child exits.
         recovering_ = true;
@@ -578,7 +577,11 @@ private:
             daemon_.on_child_exited();
             return;
         }
-        if (was_covered || recovering_) {
+        // A locker that was killed or lost the display may have taken the
+        // compositor lock before it died. The other codes prove it did not.
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        const bool may_hold_lock = code == -1 || code == 2;
+        if (was_covered || recovering_ || may_hold_lock) {
             recovering_ = true;
             daemon_.set_recovering(true);
             if (daemon_.on_child_crashed()) {
@@ -591,7 +594,7 @@ private:
             }
             return;
         }
-        if (daemon_.release_pending() && !was_covered) {
+        if (daemon_.release_pending()) {
             daemon_.on_child_exited();
             finish_lock_clients("ERR lock failed\n");
             QTimer::singleShot(250, this, [this] {
@@ -606,21 +609,6 @@ private:
                 std::cerr << "latch: locker exited before the screen was covered; releasing sleep delay\n";
                 daemon_.on_ready_timeout();
             });
-            return;
-        }
-        if (retiring_ || recovering_) {
-            retiring_ = false;
-            recovering_ = true;
-            daemon_.set_recovering(true);
-            daemon_.on_spawn_failed();
-            if (daemon_.on_child_crashed()) {
-                recovery_armed_ = false;
-                daemon_.on_lock_request();
-                start_recovery_watch();
-            } else {
-                recovery_armed_ = false;
-                schedule_recovery_retry(kBudgetRetryMs);
-            }
             return;
         }
         daemon_.on_child_exited();
@@ -912,7 +900,6 @@ private:
     bool already_ = false;
     bool recovering_ = false;
     bool recovery_armed_ = false;
-    bool retiring_ = false;
     bool adopted_ = false;
     unsigned long long adopted_start_ = 0;
     long long locked_since_epoch_ = 0;
