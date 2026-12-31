@@ -5,6 +5,10 @@
 set -eu
 mode=${FAKE_LOCKER_MODE:-exit}
 ready_fd=3
+unlock_fd=4
+if [ -n "${FAKE_LOCKER_PIDFILE:-}" ]; then
+    printf '%s\n' "$" >"$FAKE_LOCKER_PIDFILE"
+fi
 if [ -n "${FAKE_LOCKER_ARGS:-}" ]; then
     printf '%s\n' "$*" >"$FAKE_LOCKER_ARGS"
 fi
@@ -12,6 +16,10 @@ while [ "$#" -gt 0 ]; do
     case $1 in
         --ready-fd)
             ready_fd=$2
+            shift 2
+            ;;
+        --unlock-fd)
+            unlock_fd=$2
             shift 2
             ;;
         *)
@@ -34,7 +42,30 @@ stay() {
         sleep 1
     done
 }
+# Exit 0, a real unlock, once the daemon asks. Stay if the daemon goes away.
+wait_unlock() {
+    if [ "$(eval "head -c 1 <&$unlock_fd")" = u ]; then
+        exit 0
+    fi
+    stay
+}
 case $mode in
+    unlockable)
+        bump_count >/dev/null
+        printf '\n' >&"$ready_fd"
+        wait_unlock
+        ;;
+    crash-slow-unlockable)
+        count=$(bump_count)
+        if [ "$count" -eq 1 ]; then
+            printf '\n' >&"$ready_fd"
+            sleep 0.3
+            exit 1
+        fi
+        sleep 1.5
+        printf '\n' >&"$ready_fd"
+        wait_unlock
+        ;;
     ready)
         bump_count >/dev/null
         printf '\n' >&"$ready_fd"

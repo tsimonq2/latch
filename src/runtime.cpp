@@ -213,7 +213,11 @@ public:
 public slots:
     void prepare_sleep(bool sleeping) { prepare(sleeping, true); }
     void prepare_shutdown(bool shutting_down) { prepare(shutting_down, false); }
-    void session_lock() { daemon_.on_lock_request(); }
+    void session_lock()
+    {
+        unlock_when_ready_ = false;
+        daemon_.on_lock_request();
+    }
     void session_unlock() { daemon_.on_unlock_signal(); }
 
 private:
@@ -234,6 +238,9 @@ private:
     void prepare(bool starting, bool sleep)
     {
         const bool alive = child_alive();
+        if (starting) {
+            unlock_when_ready_ = false;
+        }
         if (sleep) {
             daemon_.on_prepare_sleep(starting, alive);
         } else {
@@ -294,6 +301,7 @@ private:
             return;
         }
         pending_lock_clients_.push_back(client);
+        unlock_when_ready_ = false;
         daemon_.on_lock_request();
         if (child_pid_ <= 0 && !daemon_.covered() && !recovering_) {
             finish_lock_clients("ERR lock failed\n");
@@ -378,6 +386,21 @@ private:
         ready_fd_.reset();
     }
 
+    void note_ready()
+    {
+        daemon_.on_child_ready();
+        recovering_ = false;
+        daemon_.set_recovering(false);
+        recovery_armed_ = false;
+        recovery_delay_ms_ = 250;
+        ready_timer_.stop();
+        child_ready_timer_.stop();
+        finish_lock_clients("OK\n");
+        if (unlock_when_ready_) {
+            signal_child_unlock();
+        }
+    }
+
     bool take_ready_byte()
     {
         if (!ready_fd_) {
@@ -386,13 +409,7 @@ private:
         char byte = 0;
         const ssize_t n = read(ready_fd_.get(), &byte, 1);
         if (n == 1 && byte == '\n') {
-            daemon_.on_child_ready();
-            recovering_ = false;
-            daemon_.set_recovering(false);
-            recovery_armed_ = false;
-            recovery_delay_ms_ = 250;
-            child_ready_timer_.stop();
-            finish_lock_clients("OK\n");
+            note_ready();
             return true;
         }
         return false;
@@ -653,7 +670,15 @@ private:
 
     void signal_child_unlock()
     {
+        if (!daemon_.covered()) {
+            // Only a locker that holds the session can unlock it. Ask the
+            // next one that covers the screen.
+            unlock_when_ready_ = true;
+            return;
+        }
+        unlock_when_ready_ = false;
         if (!unlock_write_fd_) {
+            std::cerr << "latch: this locker cannot take an unlock signal; use the password\n";
             return;
         }
         const char byte = 'u';
@@ -710,6 +735,18 @@ private:
             fail_spawn();
             return;
         }
+        std::vector<std::string> args = {program, "lock", "--ready-fd", "3", "--unlock-fd", "4", "--require-lock"};
+        if (!snapshot_.empty()) {
+            args.insert(args.end(), {"--config", snapshot_.string()});
+        }
+        if (!pam_service_.empty()) {
+            args.insert(args.end(), {"--pam-service", pam_service_});
+        }
+        std::vector<char*> argv;
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
         const pid_t pid = fork();
         if (pid < 0) {
             close(pipe_fd[0]);
@@ -720,41 +757,18 @@ private:
             return;
         }
         if (pid == 0) {
-            if (pipe_fd[1] != 3) {
-                if (dup2(pipe_fd[1], 3) < 0) {
-                    _exit(127);
-                }
-                close(pipe_fd[1]);
-            } else if (fcntl(3, F_SETFD, 0) != 0) {
+            // Move both ends clear of 3 and 4 first, so neither dup2 can close
+            // a descriptor that is still needed. Everything else is CLOEXEC.
+            const int ready_end = fcntl(pipe_fd[1], F_DUPFD_CLOEXEC, 10);
+            const int unlock_end = fcntl(unlock_pipe[0], F_DUPFD_CLOEXEC, 10);
+            if (ready_end < 0 || unlock_end < 0 || dup2(ready_end, 3) < 0 || dup2(unlock_end, 4) < 0) {
                 _exit(127);
             }
             const int flags = fcntl(3, F_GETFL, 0);
             if (flags >= 0) {
                 (void)fcntl(3, F_SETFL, flags & ~O_NONBLOCK);
             }
-            if (pipe_fd[0] != 3) {
-                close(pipe_fd[0]);
-            }
-            if (dup2(unlock_pipe[0], 4) < 0 || fcntl(4, F_SETFD, 0) != 0) {
-                _exit(127);
-            }
-            close(unlock_pipe[0]);
-            close(unlock_pipe[1]);
-            const char* config_arg = snapshot_.empty() ? nullptr : snapshot_.c_str();
-            const char* pam_arg = pam_service_.empty() ? nullptr : pam_service_.c_str();
-            if (config_arg != nullptr && pam_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
-                      "--require-lock", "--config", config_arg, "--pam-service", pam_arg, nullptr);
-            } else if (config_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
-                      "--require-lock", "--config", config_arg, nullptr);
-            } else if (pam_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
-                      "--require-lock", "--pam-service", pam_arg, nullptr);
-            } else {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
-                      "--require-lock", nullptr);
-            }
+            execv(argv[0], argv.data());
             _exit(127);
         }
         close(unlock_pipe[0]);
@@ -772,14 +786,7 @@ private:
             char byte = 0;
             const ssize_t n = read(ready_fd_.get(), &byte, 1);
             if (n == 1 && byte == '\n') {
-                daemon_.on_child_ready();
-                recovering_ = false;
-                daemon_.set_recovering(false);
-                recovery_armed_ = false;
-                recovery_delay_ms_ = 250;
-                ready_timer_.stop();
-                child_ready_timer_.stop();
-                finish_lock_clients("OK\n");
+                note_ready();
                 retire_ready();
                 return;
             }
@@ -819,6 +826,7 @@ private:
     bool recovering_ = false;
     bool recovery_armed_ = false;
     bool retiring_ = false;
+    bool unlock_when_ready_ = false;
     int recovery_delay_ms_ = 250;
     static constexpr int kLockReadyTimeoutMs = 5000;
 };

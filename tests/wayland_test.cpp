@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <thread>
@@ -1086,6 +1087,36 @@ void test_unlock_fd_unlocks_without_password()
     std::filesystem::remove_all(runtime);
 }
 
+void test_closed_unlock_fd_does_not_spin()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.start(runtime);
+    int unlock_pipe[2] = {-1, -1};
+    CHECK(pipe(unlock_pipe) == 0);
+    close(unlock_pipe[1]);
+    latch::SessionRequest request;
+    request.unlock_fd = unlock_pipe[0];
+    // The session thread waits here with the daemon's end already closed.
+    request.authenticate = [](std::string_view password) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        return latch::AuthReply{password == "secret", {}};
+    };
+    timespec before{};
+    timespec after{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before);
+    CHECK(latch::run_session(request) == 0);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after);
+    const double used = static_cast<double>(after.tv_sec - before.tv_sec) +
+                        static_cast<double>(after.tv_nsec - before.tv_nsec) / 1e9;
+    CHECK(used < 1.0);
+    CHECK(mock.unlocked.load());
+    close(unlock_pipe[0]);
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -1127,6 +1158,7 @@ int main()
     test_unlock_protocol(2, false, 2, false);
     test_unlock_protocol(0, true, 2, false);
     test_unlock_fd_unlocks_without_password();
+    test_closed_unlock_fd_does_not_spin();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

@@ -218,6 +218,12 @@ target_include_directories(runtime_lock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_definitions(runtime_lock_test PRIVATE
     FAKE_LOCKER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_locker.sh")
 latch_warnings(runtime_lock_test)
+qt_add_executable(daemon_driver tests/daemon_driver.cpp src/runtime.cpp src/control.cpp)
+target_link_libraries(daemon_driver PRIVATE latch_daemon Qt6::Core Qt6::DBus)
+latch_warnings(daemon_driver)
+add_test(NAME unlock_signal COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/unlock_signal.sh
+         $<TARGET_FILE:daemon_driver> $<TARGET_FILE:latch>)
+set_tests_properties(unlock_signal PROPERTIES TIMEOUT 45)
 add_test(NAME runtime_lock COMMAND runtime_lock_test)
 set_tests_properties(runtime_lock PROPERTIES TIMEOUT 70)
 set_tests_properties(cli_config PROPERTIES

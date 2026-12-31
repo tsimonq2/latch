@@ -1285,15 +1285,20 @@ int run_session(const SessionRequest& request)
         if (client.running && client.request.unlock_fd >= 0 && waited > 0 &&
             (fds[unlock_slot].revents & (POLLIN | POLLHUP)) != 0) {
             char byte = 0;
-            if (read(client.request.unlock_fd, &byte, 1) == 1) {
+            const ssize_t got = read(client.request.unlock_fd, &byte, 1);
+            if (got == 1) {
                 unlock_now(client);
+            } else if (got == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                // The daemon is gone. A closed pipe stays readable, so polling
+                // it again would spin. The password still unlocks.
+                client.request.unlock_fd = -1;
             }
         }
         if (client.running && client.checking &&
             (client.auth_done.load(std::memory_order_acquire) ||
              (waited > 0 && client.auth_fd >= 0 && (fds[1].revents & POLLIN) != 0 && fds[1].fd == client.auth_fd))) {
             finish_auth(client);
-        } else         if (client.running && waited == 0) {
+        } else if (client.running && waited == 0) {
             repaint(client);
         }
         if (client.running && client.ready_sent) {

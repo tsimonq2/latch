@@ -232,10 +232,9 @@ void SessionDaemon::on_lock_request()
 
 void SessionDaemon::on_unlock_signal()
 {
-    if (!config_.logind.honor_unlock_signal) {
+    if (!config_.logind.honor_unlock_signal || (!locked_ && !saw_ready_)) {
         return;
     }
-    recovering_ = false;
     if (unlock_child_) {
         unlock_child_();
     }

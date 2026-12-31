@@ -47,6 +47,10 @@ class Session(dbus.service.Object):
     def __init__(self, bus, path):
         super().__init__(bus, path)
 
+    @dbus.service.signal("org.freedesktop.login1.Session", signature="")
+    def Unlock(self):
+        pass
+
     @dbus.service.method("org.freedesktop.login1.Session", in_signature="b", out_signature="")
     def SetLockedHint(self, locked):
         delay = float(os.environ.get("LATCH_HINT_DELAY", "0"))
@@ -84,7 +88,15 @@ def main():
             return False
         return True
 
+    def maybe_unlock():
+        trigger = os.environ.get("LATCH_UNLOCK_TRIGGER")
+        if trigger and os.path.exists(trigger):
+            os.unlink(trigger)
+            session.Unlock()
+        return True
+
     GLib.timeout_add(50, maybe_sleep)
+    GLib.timeout_add(50, maybe_unlock)
     loop.run()
 
 
