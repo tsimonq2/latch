@@ -209,7 +209,10 @@ public:
         if (adopt_recorded()) {
             return;
         }
-        const auto record = read_locker_record();
+        auto record = read_locker_record();
+        if (record && record->display != locker_display()) {
+            record.reset();
+        }
         if (record || login_.locked_hint()) {
             // The previous locker died before this daemon started, or logind
             // still believes the session is locked. Recover it instead of
@@ -238,7 +241,7 @@ private:
     bool adopt_recorded()
     {
         const auto record = read_locker_record();
-        if (!record || !same_process(record->pid, record->start)) {
+        if (!record || record->display != locker_display() || !record_is_live(*record)) {
             return false;
         }
         adopted_ = true;
@@ -464,9 +467,7 @@ private:
             locked_since_epoch_ = epoch_seconds();
         }
         if (child_pid_ > 0) {
-            write_locker_record(child_pid_, locked_since_epoch_);
-            const auto record = read_locker_record();
-            record_seen_ = record && record->pid == child_pid_;
+            record_seen_ = write_locker_record(child_pid_, locked_since_epoch_);
         }
         recovering_ = false;
         daemon_.set_recovering(false);

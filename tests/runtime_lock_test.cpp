@@ -323,6 +323,65 @@ void run_release_case()
     std::filesystem::remove_all(dir, ec);
 }
 
+pid_t start_sleeper()
+{
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execlp("sleep", "sleep", "60", nullptr);
+        _exit(127);
+    }
+    CHECK(pid > 0);
+    return pid;
+}
+
+// Two compositors can share one runtime directory. A lock on one must not
+// replace, adopt or recover the lock on the other.
+void run_two_display_case()
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "ready", 1);
+    unsetenv("FAKE_LOCKER_COUNT");
+    setenv("WAYLAND_DISPLAY", "wayland-a", 1);
+    const pid_t first = start_sleeper();
+    const pid_t second = start_sleeper();
+    CHECK(latch::write_locker_record(first, 100));
+    setenv("WAYLAND_DISPLAY", "wayland-b", 1);
+    CHECK(!latch::write_locker_record(second, 200));
+    auto record = latch::read_locker_record();
+    CHECK(record.has_value() && record->pid == first && record->locked_at == 100);
+    CHECK(record.has_value() && record->display == dir.string() + "/wayland-a");
+
+    // This daemon serves display b, so the lock on a is not its own.
+    const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(daemon > 0);
+    CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+    CHECK(wait_for_status("OK unlocked", std::chrono::milliseconds(1000)));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "OK\n");
+    record = latch::read_locker_record();
+    CHECK(record.has_value() && record->pid == first);
+
+    // An unlock on a must not end the coverage on b.
+    latch::clear_locker_record(first);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(wait_for_status("OK locked", std::chrono::milliseconds(200)));
+    stop_daemon(daemon);
+
+    // A dead locker cannot keep the record.
+    CHECK(latch::write_locker_record(first, 100));
+    signal_child(first, SIGKILL);
+    reap_child(first);
+    CHECK(latch::write_locker_record(second, 200));
+    signal_child(second, SIGKILL);
+    reap_child(second);
+    unsetenv("WAYLAND_DISPLAY");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -334,6 +393,7 @@ int main(int argc, char** argv)
     }
     if (argc > 1 && std::string(argv[1]) == "handover") {
         run_release_case();
+        run_two_display_case();
         return latch_failures == 0 ? 0 : 1;
     }
     run_case("ready", "OK\n", true);
@@ -819,7 +879,7 @@ int main(int argc, char** argv)
             _exit(127);
         }
         CHECK(direct > 0);
-        latch::write_locker_record(direct, latch::epoch_seconds() - 80);
+        CHECK(latch::write_locker_record(direct, latch::epoch_seconds() - 80));
         std::string reply;
         CHECK(latch::ask_daemon("lock", reply));
         CHECK(reply == "OK\n");

@@ -243,7 +243,7 @@ int main(int argc, char** argv)
     const bool direct = invocation.unlock_fd < 0;
     request.on_ready = [&login, direct] {
         if (direct) {
-            latch::write_locker_record(getpid(), latch::epoch_seconds());
+            (void)latch::write_locker_record(getpid(), latch::epoch_seconds());
         }
         login.set_locked(true);
     };

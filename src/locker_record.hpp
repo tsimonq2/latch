@@ -23,6 +23,7 @@ struct LockerRecord {
     pid_t pid = -1;
     unsigned long long start = 0;
     long long locked_at = 0;
+    std::string display;
 };
 
 inline std::filesystem::path locker_record_path()
@@ -32,6 +33,16 @@ inline std::filesystem::path locker_record_path()
         return {};
     }
     return std::filesystem::path(dir) / "latch" / "locker";
+}
+
+// The compositor this process talks to. Two compositors can share a runtime
+// directory, and a lock on one says nothing about the other.
+inline std::string locker_display()
+{
+    const char* name = std::getenv("WAYLAND_DISPLAY");
+    const std::string display = name == nullptr || name[0] == '\0' ? "wayland-0" : name;
+    const char* dir = std::getenv("XDG_RUNTIME_DIR");
+    return display[0] == '/' || dir == nullptr ? display : std::string(dir) + "/" + display;
 }
 
 inline long long epoch_seconds()
@@ -85,25 +96,36 @@ inline std::optional<LockerRecord> read_locker_record()
     if (!(in >> record.pid >> record.start >> record.locked_at) || record.pid <= 0) {
         return std::nullopt;
     }
+    std::getline(in >> std::ws, record.display);
     return record;
 }
 
-inline void write_locker_record(pid_t pid, long long locked_at)
+inline bool record_is_live(const LockerRecord& record)
+{
+    return same_process(record.pid, record.start);
+}
+
+// Fails when another live locker owns the record. That one covers a different
+// compositor, and losing its record would end its crash recovery.
+inline bool write_locker_record(pid_t pid, long long locked_at)
 {
     const auto path = locker_record_path();
     const auto start = process_start(pid);
     if (path.empty() || !start) {
-        return;
+        return false;
+    }
+    if (const auto held = read_locker_record(); held && held->pid != pid && record_is_live(*held)) {
+        return false;
     }
     (void)mkdir(path.parent_path().c_str(), 0700);
     std::string tmp = path.string() + ".XXXXXX";
     // mkstemp creates the file with mode 0600.
     const int fd = mkstemp(tmp.data());
     if (fd < 0) {
-        return;
+        return false;
     }
-    const std::string body =
-        std::to_string(pid) + " " + std::to_string(*start) + " " + std::to_string(locked_at) + "\n";
+    const std::string body = std::to_string(pid) + " " + std::to_string(*start) + " " + std::to_string(locked_at) +
+                             " " + locker_display() + "\n";
     const bool wrote = write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
     const bool closed = close(fd) == 0;
     std::error_code ec;
@@ -112,7 +134,9 @@ inline void write_locker_record(pid_t pid, long long locked_at)
     }
     if (!wrote || !closed || ec) {
         std::filesystem::remove(tmp, ec);
+        return false;
     }
+    return true;
 }
 
 // True only when the file is known to be gone, not when it cannot be read.
