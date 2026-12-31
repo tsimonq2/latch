@@ -38,6 +38,12 @@ struct Mock {
     bool reject = false;
     bool replace_seat = false;
     bool seat_replaced = false;
+    bool drop_frames = false;
+    bool dismiss_notice = false;
+    bool notice_key_sent = false;
+    std::atomic<bool> notice_painted{false};
+    std::chrono::steady_clock::time_point notice_at{};
+    std::chrono::steady_clock::time_point unlocked_at{};
     int output_count = 1;
     std::atomic<int> commits{0};
     std::atomic<bool> locked_sent{false};
@@ -131,9 +137,13 @@ void surface_destroy(wl_client*, wl_resource* resource)
 }
 void surface_attach(wl_client*, wl_resource*, wl_resource*, int32_t, int32_t) {}
 void surface_damage(wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t) {}
-void surface_frame(wl_client* client, wl_resource*, uint32_t callback)
+void surface_frame(wl_client* client, wl_resource* resource, uint32_t callback)
 {
+    auto* mock = mock_from(resource);
     wl_resource* done = wl_resource_create(client, &wl_callback_interface, 1, callback);
+    if (done && mock != nullptr && mock->drop_frames) {
+        return;
+    }
     if (done) {
         wl_callback_send_done(done, 0);
         wl_resource_destroy(done);
@@ -300,6 +310,7 @@ void lock_unlock(wl_client*, wl_resource* resource)
 {
     auto* mock = mock_from(resource);
     mock->unlocked = true;
+    mock->unlocked_at = std::chrono::steady_clock::now();
     mock->lock_resource = nullptr;
     wl_resource_destroy(resource);
 }
@@ -401,6 +412,11 @@ void Mock::loop()
         }
         if (replace_seat && seat_replaced && keyboard != nullptr && type_password && locked_sent.load()) {
             type_secret();
+        }
+        if (dismiss_notice && notice_painted.load() && !notice_key_sent && keyboard != nullptr) {
+            wl_keyboard_send_key(keyboard, 90, 90, 57, WL_KEYBOARD_KEY_STATE_PRESSED);
+            wl_keyboard_send_key(keyboard, 91, 90, 57, WL_KEYBOARD_KEY_STATE_RELEASED);
+            notice_key_sent = true;
         }
         wl_display_flush_clients(display);
         wl_event_loop_dispatch(wl_display_get_event_loop(display), 20);
@@ -686,6 +702,51 @@ void test_seat_replacement_unlocks()
     std::filesystem::remove_all(runtime);
 }
 
+void test_expiry_notice_hold(bool dismiss, bool drop_frames)
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.dismiss_notice = dismiss;
+    mock.drop_frames = drop_frames;
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.authenticate = [](std::string_view password) {
+        latch::AuthReply reply{password == "secret", {}};
+        if (reply.ok) {
+            reply.message = "password expired, change it after unlocking";
+        }
+        return reply;
+    };
+    request.paint = [&mock](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        if (paint.fail_message.find("password expired") != std::string::npos && !mock.notice_painted.load()) {
+            mock.notice_at = std::chrono::steady_clock::now();
+            mock.notice_painted = true;
+        }
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.unlocked.load());
+    CHECK(mock.notice_painted.load());
+    const auto held = mock.unlocked_at - mock.notice_at;
+    if (dismiss) {
+        CHECK(held < std::chrono::seconds(2));
+        CHECK(mock.notice_key_sent);
+    } else {
+        CHECK(held >= std::chrono::milliseconds(1900));
+    }
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -715,6 +776,9 @@ int main()
     test_dead_key_compose();
     test_cancelled_compose_adds_nothing();
     test_seat_replacement_unlocks();
+    test_expiry_notice_hold(false, false);
+    test_expiry_notice_hold(true, false);
+    test_expiry_notice_hold(false, true);
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

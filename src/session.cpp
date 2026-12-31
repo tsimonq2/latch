@@ -82,6 +82,9 @@ struct Client {
     wl_surface* focus = nullptr;
     bool ready_sent = false;
     bool notice_unlock = false;
+    bool notice_painted = false;
+    bool notice_dismissed = false;
+    std::chrono::steady_clock::time_point notice_deadline{};
     int frame_pending = 0;
     std::vector<wl_callback*> frame_callbacks;
     bool running = true;
@@ -641,6 +644,8 @@ void unlock_now(Client& client)
 void request_notice_unlock(Client& client)
 {
     client.notice_unlock = true;
+    client.notice_painted = false;
+    client.notice_dismissed = false;
 }
 
 void finish_auth(Client& client)
@@ -896,8 +901,14 @@ void on_leave(void* data, wl_keyboard*, uint32_t, wl_surface*)
 void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state)
 {
     auto* client = static_cast<Client*>(data);
+    if (client->notice_unlock) {
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+            client->notice_dismissed = true;
+        }
+        return;
+    }
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED || client->key_state == nullptr || !client->machine.saw_locked() ||
-        client->checking || client->notice_unlock) {
+        client->checking) {
         return;
     }
     const xkb_keysym_t sym = xkb_state_key_get_one_sym(client->key_state, key + 8);
@@ -1197,7 +1208,7 @@ int run_session(const SessionRequest& request)
             fds[1].events = POLLIN;
             count = 2;
         }
-        const int waited = poll(fds, count, 1000);
+        const int waited = poll(fds, count, client.notice_unlock ? 50 : 1000);
         if (waited > 0 && (fds[0].revents & POLLIN) != 0) {
             wl_display_read_events(client.display);
         } else {
@@ -1220,9 +1231,15 @@ int run_session(const SessionRequest& request)
             repaint(client);
         }
         if (client.running && client.notice_unlock) {
-            client.notice_unlock = false;
-            wait_for_present(client);
-            unlock_now(client);
+            if (!client.notice_painted) {
+                wait_for_present(client);
+                client.notice_painted = true;
+                client.notice_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            }
+            if (client.notice_dismissed || std::chrono::steady_clock::now() >= client.notice_deadline) {
+                client.notice_unlock = false;
+                unlock_now(client);
+            }
         }
     }
     sync_unlock(client);
