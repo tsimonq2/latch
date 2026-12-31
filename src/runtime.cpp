@@ -417,6 +417,10 @@ private:
         }
         const pid_t dying = child_pid_;
         retiring_ = true;
+        // The daemon cannot prove the child never acquired the compositor
+        // lock. Keep the session locked and recover after this child exits.
+        recovering_ = true;
+        daemon_.set_recovering(true);
         if (!pending_lock_clients_.empty()) {
             finish_lock_clients("ERR lock timed out\n");
         }
@@ -458,14 +462,20 @@ private:
             }
             return;
         }
-        if (retiring_) {
+        if (retiring_ || recovering_) {
             retiring_ = false;
+            recovering_ = true;
+            daemon_.set_recovering(true);
             daemon_.on_spawn_failed();
-            if (!pending_lock_clients_.empty()) {
+            if (daemon_.on_child_crashed()) {
+                recovery_armed_ = false;
                 daemon_.on_lock_request();
                 start_recovery_watch();
-                return;
+            } else {
+                recovery_armed_ = false;
+                schedule_recovery_retry(10000);
             }
+            return;
         }
         daemon_.on_child_exited();
         finish_lock_clients("ERR lock failed\n");

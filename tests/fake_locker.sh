@@ -85,6 +85,7 @@ case $mode in
         stay
         ;;
     hang)
+        bump_count >/dev/null
         stay
         ;;
     close-ready)
