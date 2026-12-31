@@ -195,9 +195,9 @@ int main(int argc, char** argv)
         CHECK(answered);
         const auto message = latch::settings_reload_message();
         CHECK(message.find("did not apply") != std::string::npos);
-        kill(daemon, SIGTERM);
+        CHECK(signal_child(daemon, SIGTERM));
         int status = 0;
-        waitpid(daemon, &status, 0);
+        reap_child(daemon, &status);
     }
 
     {

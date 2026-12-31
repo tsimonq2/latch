@@ -234,7 +234,7 @@ void run_retry_chain_case()
     CHECK(locker > 0);
     const auto crashed = std::chrono::steady_clock::now();
     if (locker > 0) {
-        CHECK(kill(locker, SIGKILL) == 0);
+        CHECK(signal_child(locker, SIGKILL));
     }
     const std::string missing = "locker executable is missing";
     std::vector<int> clients;
@@ -448,7 +448,7 @@ int main(int argc, char** argv)
             }
         }
         CHECK(locker > 0);
-        CHECK(kill(locker, SIGKILL) == 0);
+        CHECK(signal_child(locker, SIGKILL));
         CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(2000)));
         std::string status;
         CHECK(latch::ask_daemon("status", status));
@@ -529,11 +529,11 @@ int main(int argc, char** argv)
         CHECK(first_locker > 0);
         // Simulate KillMode=process: stop the daemon process alone so the
         // locker survives.
-        kill(daemon, SIGTERM);
+        signal_child(daemon, SIGTERM);
         int status = 0;
-        waitpid(daemon, &status, 0);
+        reap_child(daemon, &status);
         if (first_locker > 0) {
-            CHECK(kill(first_locker, 0) == 0);
+            CHECK(signal_child(first_locker, 0));
         }
         const pid_t restarted = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
         CHECK(restarted > 0);
@@ -567,7 +567,7 @@ int main(int argc, char** argv)
         CHECK(read_count(count_file) == 1);
         stop_daemon(restarted);
         if (first_locker > 0) {
-            kill(first_locker, SIGKILL);
+            signal_child(first_locker, SIGKILL);
         }
         // An adopted locker that is killed is a crash. The daemon must replace
         // it and must never report the session unlocked.
@@ -592,15 +592,15 @@ int main(int argc, char** argv)
             CHECK(reply == "OK\n");
             const int adopted = read_count(pid_file);
             CHECK(adopted > 0);
-            kill(before, SIGTERM);
-            waitpid(before, &status, 0);
+            signal_child(before, SIGTERM);
+            reap_child(before, &status);
             const pid_t after = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
             CHECK(after > 0);
             CHECK(wait_status());
             CHECK(status_reply.rfind("OK locked", 0) == 0);
             CHECK(read_count(count_file) == 1);
             if (adopted > 0) {
-                CHECK(kill(adopted, SIGKILL) == 0);
+                CHECK(signal_child(adopted, SIGKILL));
             }
             bool said_unlocked = false;
             for (int i = 0; i < 40; ++i) {
@@ -635,10 +635,10 @@ int main(int argc, char** argv)
         CHECK(reply == "OK\n");
         const int second_locker = read_count(pid_file);
         CHECK(second_locker > 0);
-        kill(d2, SIGKILL);
-        waitpid(d2, &status, 0);
+        signal_child(d2, SIGKILL);
+        reap_child(d2, &status);
         if (second_locker > 0) {
-            kill(second_locker, SIGKILL);
+            signal_child(second_locker, SIGKILL);
         }
         const pid_t d3 = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
         CHECK(d3 > 0);
@@ -691,7 +691,7 @@ int main(int argc, char** argv)
         const int locker = read_count(pid_file);
         CHECK(locker > 0);
         if (locker > 0) {
-            CHECK(kill(locker, SIGKILL) == 0);
+            CHECK(signal_child(locker, SIGKILL));
             for (int i = 0; i < 1000; ++i) {
                 std::ifstream stat(std::filesystem::path("/proc") / std::to_string(locker) / "stat");
                 std::string line;
@@ -761,8 +761,8 @@ int main(int argc, char** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(read_count(count_file) == 1);
         latch::clear_locker_record();
-        kill(direct, SIGKILL);
-        waitpid(direct, nullptr, 0);
+        signal_child(direct, SIGKILL);
+        reap_child(direct);
         bool unlocked = false;
         for (int i = 0; i < 40 && !unlocked; ++i) {
             unlocked = latch::ask_daemon("status", reply) && reply == "OK unlocked\n";
@@ -790,7 +790,7 @@ int main(int argc, char** argv)
         const pid_t second = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH), {}, other);
         CHECK(second > 0);
         int status = 0;
-        CHECK(waitpid(second, &status, 0) == second);
+        CHECK(reap_child(second, &status));
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         std::ifstream in(dir / "latch" / "validated.yaml");
         const std::string text((std::istreambuf_iterator<char>(in)), {});
