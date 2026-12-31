@@ -266,30 +266,26 @@ add_custom_target(latch_man ALL DEPENDS ${LATCH_MAN1} ${LATCH_MAN5})
 
 include(GNUInstallDirs)
 
-# GNUInstallDirs maps prefix /usr and / to /etc. An explicit absolute
-# CMAKE_INSTALL_SYSCONFDIR wins. Resolve relative destinations at install
-# time so cmake --install --prefix relocates them with the binary.
-set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}")
-set(LATCH_SYSCONFDIR_ABS "")
-if(IS_ABSOLUTE "${CMAKE_INSTALL_SYSCONFDIR}")
-    set(LATCH_SYSCONFDIR_ABS "${CMAKE_INSTALL_SYSCONFDIR}")
-    set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_SYSCONFDIR}")
-endif()
-set(LATCH_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
-
+# The install script resolves relative directories against the prefix that
+# cmake --install uses, so --prefix moves every file together.
 set(LATCH_SYSTEMD_USER_UNIT_DIR "" CACHE PATH "Install directory for systemd user units")
-if(NOT LATCH_SYSTEMD_USER_UNIT_DIR)
-    set(LATCH_SYSTEMD_USER_UNIT_DIR "lib/systemd/user")
+set(LATCH_UNITDIR "${LATCH_SYSTEMD_USER_UNIT_DIR}")
+set(LATCH_UNITDIR_CHOSEN ON)
+if(NOT LATCH_UNITDIR)
+    set(LATCH_UNITDIR_CHOSEN OFF)
+    set(LATCH_UNITDIR "lib/systemd/user")
     if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
         pkg_check_modules(SYSTEMD_UNIT QUIET systemd)
         if(SYSTEMD_UNIT_FOUND)
             pkg_get_variable(LATCH_SYSTEMD_USER_UNIT_FROM_PC systemd systemduserunitdir)
             if(LATCH_SYSTEMD_USER_UNIT_FROM_PC)
-                set(LATCH_SYSTEMD_USER_UNIT_DIR "${LATCH_SYSTEMD_USER_UNIT_FROM_PC}")
+                set(LATCH_UNITDIR "${LATCH_SYSTEMD_USER_UNIT_FROM_PC}")
             endif()
         endif()
     endif()
 endif()
+# Created here, so that an install as root leaves the directory writable.
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/generated)
 configure_file(cmake/latch_install.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/latch_install.cmake @ONLY)
 
 install(TARGETS latch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -300,8 +296,8 @@ install(FILES data/io.github.tsimonq2.latch.desktop data/io.github.tsimonq2.latc
 install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/latch_install.cmake)
 
 add_test(NAME install_layout COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_layout.sh
-         ${CMAKE_BINARY_DIR} ${CMAKE_INSTALL_PREFIX} ${LATCH_SYSCONFDIR}
-         ${LATCH_SYSTEMD_USER_UNIT_DIR} ${LATCH_BINDIR} ${CMAKE_CURRENT_SOURCE_DIR})
+         ${CMAKE_BINARY_DIR} ${CMAKE_INSTALL_PREFIX} ${CMAKE_INSTALL_SYSCONFDIR} ${LATCH_UNITDIR}
+         ${LATCH_UNITDIR_CHOSEN} ${CMAKE_INSTALL_BINDIR} ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(install_layout PROPERTIES TIMEOUT 120)
 
 add_executable(spawn_path_test tests/spawn_path_test.cpp)

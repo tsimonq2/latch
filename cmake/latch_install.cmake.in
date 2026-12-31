@@ -1,24 +1,30 @@
-# Install PAM and XDG files from the prefix that cmake --install actually
-# uses. file(INSTALL) already honors DESTDIR. file(RENAME) does not.
+# Installs the files whose place or content depends on the prefix that
+# cmake --install actually uses. file(INSTALL) honors DESTDIR and records what
+# it installs in the manifest.
 
 set(_latch_prefix "${CMAKE_INSTALL_PREFIX}")
 if(_latch_prefix STREQUAL "")
     set(_latch_prefix "@CMAKE_INSTALL_PREFIX@")
 endif()
-if(NOT _latch_prefix STREQUAL "/" AND _latch_prefix MATCHES "/$")
-    string(REGEX REPLACE "/+$" "" _latch_prefix "${_latch_prefix}")
-endif()
+set(_latch_configure_prefix "@CMAKE_INSTALL_PREFIX@")
+foreach(_latch_var _latch_prefix _latch_configure_prefix)
+    if(NOT ${_latch_var} STREQUAL "/")
+        string(REGEX REPLACE "/+$" "" ${_latch_var} "${${_latch_var}}")
+    endif()
+endforeach()
+# "/" plus a relative directory must not start with two slashes.
+string(REGEX REPLACE "/$" "" _latch_base "${_latch_prefix}")
 
-set(_latch_sysconf_abs "@LATCH_SYSCONFDIR_ABS@")
-if(NOT _latch_sysconf_abs STREQUAL "")
-    set(_latch_sysconf "${_latch_sysconf_abs}")
-elseif(_latch_prefix STREQUAL "/usr" OR _latch_prefix STREQUAL "/")
-    set(_latch_sysconf "/etc")
-elseif(_latch_prefix MATCHES "^/opt/.+")
-    string(REGEX REPLACE "^/opt/" "" _latch_opt "${_latch_prefix}")
-    set(_latch_sysconf "/etc/opt/${_latch_opt}")
-else()
-    set(_latch_sysconf "${_latch_prefix}/etc")
+# The same special prefixes as in GNUInstallDirs.
+set(_latch_sysconf "@CMAKE_INSTALL_SYSCONFDIR@")
+if(NOT IS_ABSOLUTE "${_latch_sysconf}")
+    if(_latch_prefix STREQUAL "/usr" OR _latch_prefix STREQUAL "/")
+        set(_latch_sysconf "/${_latch_sysconf}")
+    elseif(_latch_prefix MATCHES "^/opt/.+")
+        set(_latch_sysconf "/${_latch_sysconf}${_latch_prefix}")
+    else()
+        set(_latch_sysconf "${_latch_base}/${_latch_sysconf}")
+    endif()
 endif()
 
 file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/pam/latch"
@@ -26,37 +32,33 @@ file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/pam/latch"
 file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/config.yaml"
      DESTINATION "${_latch_sysconf}/xdg/latch")
 file(INSTALL "@CMAKE_CURRENT_SOURCE_DIR@/data/latch-autostart.desktop"
-     DESTINATION "${_latch_sysconf}/xdg/autostart")
-
-set(_autostart_dir "$ENV{DESTDIR}${_latch_sysconf}/xdg/autostart")
-file(RENAME "${_autostart_dir}/latch-autostart.desktop"
-     "${_autostart_dir}/io.github.tsimonq2.latch.desktop")
+     DESTINATION "${_latch_sysconf}/xdg/autostart"
+     RENAME io.github.tsimonq2.latch.desktop)
 
 set(_latch_bindir "@CMAKE_INSTALL_BINDIR@")
-if(IS_ABSOLUTE "${_latch_bindir}")
-    set(_latch_bindir_full "${_latch_bindir}")
-else()
-    set(_latch_bindir_full "${_latch_prefix}/${_latch_bindir}")
+if(NOT IS_ABSOLUTE "${_latch_bindir}")
+    set(_latch_bindir "${_latch_base}/${_latch_bindir}")
 endif()
 
-set(_latch_unitdir "@LATCH_SYSTEMD_USER_UNIT_DIR@")
-set(_latch_configure_prefix "@CMAKE_INSTALL_PREFIX@")
-if(NOT _latch_configure_prefix STREQUAL "/" AND _latch_configure_prefix MATCHES "/$")
-    string(REGEX REPLACE "/+$" "" _latch_configure_prefix "${_latch_configure_prefix}")
+# A directory that the user chose stays. One that pkg-config reported belongs to
+# the configured prefix only.
+set(_latch_unitdir "@LATCH_UNITDIR@")
+if(IS_ABSOLUTE "${_latch_unitdir}" AND NOT "@LATCH_UNITDIR_CHOSEN@" AND
+   NOT _latch_prefix STREQUAL _latch_configure_prefix)
+    set(_latch_unitdir "lib/systemd/user")
 endif()
-if(IS_ABSOLUTE "${_latch_unitdir}")
-    if(NOT _latch_prefix STREQUAL _latch_configure_prefix)
-        set(_latch_unitdir "${_latch_prefix}/lib/systemd/user")
-    endif()
-else()
-    set(_latch_unitdir "${_latch_prefix}/${_latch_unitdir}")
+if(NOT IS_ABSOLUTE "${_latch_unitdir}")
+    set(_latch_unitdir "${_latch_base}/${_latch_unitdir}")
 endif()
 
-set(_unit_dir "$ENV{DESTDIR}${_latch_unitdir}")
-file(MAKE_DIRECTORY "${_unit_dir}")
-file(READ "@CMAKE_CURRENT_SOURCE_DIR@/data/latch.service.in" _unit)
-set(_bindir_token "@")
-string(APPEND _bindir_token "LATCH_BINDIR@")
-string(REPLACE "${_bindir_token}" "${_latch_bindir_full}" _unit "${_unit}")
-file(WRITE "${_unit_dir}/latch.service" "${_unit}")
-
+# systemd splits the command at spaces and expands % in it.
+set(_latch_exec "${_latch_bindir}/latch")
+string(REPLACE "\\" "\\\\" _latch_exec "${_latch_exec}")
+string(REPLACE "\"" "\\\"" _latch_exec "${_latch_exec}")
+string(REPLACE "%" "%%" _latch_exec "${_latch_exec}")
+file(READ "@CMAKE_CURRENT_SOURCE_DIR@/data/latch.service.in" _latch_unit)
+string(REPLACE "{LATCH_EXEC}" "\"${_latch_exec}\"" _latch_unit "${_latch_unit}")
+set(_latch_generated "@CMAKE_CURRENT_BINARY_DIR@/generated/latch.service")
+file(REMOVE "${_latch_generated}")
+file(WRITE "${_latch_generated}" "${_latch_unit}")
+file(INSTALL "${_latch_generated}" DESTINATION "${_latch_unitdir}")

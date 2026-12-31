@@ -1,106 +1,128 @@
 #!/bin/sh
-# Staged install check for one configured prefix.
-# Usage: install_layout.sh BUILD_DIR PREFIX SYSCONFDIR UNITDIR BINDIR [SOURCE_DIR]
+# Staged install checks. The directories are the raw configured values, so a
+# relative one must follow --prefix and an absolute one must not.
+# Usage: install_layout.sh BUILD_DIR PREFIX SYSCONFDIR UNITDIR UNITDIR_CHOSEN BINDIR SOURCE_DIR
 set -eu
 
 build=$1
 prefix=$2
-sysconf=$3
+sysconfdir=$3
 unitdir=$4
-bindir=$5
-source_dir=${6:-}
+unitdir_chosen=$5
+bindir=$6
+source_dir=$7
 
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
 
-DESTDIR=$stage cmake --install "$build" --prefix "$prefix" >/dev/null
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+need() { [ -e "$1" ] || fail "missing $1"; }
 
-need() {
-    path=$1
-    if [ ! -e "$path" ]; then
-        echo "missing $path" >&2
-        exit 1
-    fi
+# under PREFIX DIR: where a configured directory ends up.
+under() {
+    case $2 in
+        /*) echo "$2" ;;
+        *) echo "${1%/}/$2" ;;
+    esac
+}
+# The special prefixes of GNUInstallDirs.
+sysconf_for() {
+    case $2 in
+        /*) echo "$2" ;;
+        *) case $1 in
+            /usr | /) echo "/$2" ;;
+            /opt/*) echo "/$2$1" ;;
+            *) echo "$1/$2" ;;
+        esac ;;
+    esac
 }
 
-case $unitdir in
-    /*) unit_root=$stage$unitdir ;;
-    *) unit_root=$stage$prefix/$unitdir ;;
-esac
+# check_script STAGE SYSCONF UNITDIR EXEC: what latch_install.cmake installs.
+check_script() {
+    need "$1$2/pam.d/latch"
+    need "$1$2/xdg/latch/config.yaml"
+    need "$1$2/xdg/autostart/io.github.tsimonq2.latch.desktop"
+    [ ! -e "$1$2/xdg/autostart/latch-autostart.desktop" ] || fail "the autostart file kept its source name"
+    need "$1$3/latch.service"
+    line=$(grep '^ExecStart=' "$1$3/latch.service")
+    [ "$line" = "ExecStart=$4 daemon" ] || fail "unexpected $line, wanted $4"
+    [ "$(find "$1" -path '*/pam.d/latch' | wc -l)" -eq 1 ] || fail "more than one PAM file in $1"
+    [ "$(find "$1" -name latch.service | wc -l)" -eq 1 ] || fail "more than one unit in $1"
+}
 
-need "$stage$bindir/latch"
-need "$stage$sysconf/pam.d/latch"
-need "$stage$sysconf/xdg/latch/config.yaml"
-need "$stage$sysconf/xdg/autostart/io.github.tsimonq2.latch.desktop"
-need "$unit_root/latch.service"
-
-exec_line=$(grep '^ExecStart=' "$unit_root/latch.service")
-case $exec_line in
-    "ExecStart=$bindir/latch daemon") ;;
-    *)
-        echo "unexpected ExecStart: $exec_line" >&2
-        exit 1
-        ;;
-esac
-
-if [ ! -x "$stage$bindir/latch" ]; then
-    echo "installed binary is not executable: $stage$bindir/latch" >&2
-    exit 1
-fi
-
-# cmake --install --prefix must relocate PAM and XDG files with the binary.
+# The real build, at the configured prefix and at another one.
 other=/usr
-if [ "$prefix" = "/usr" ]; then
-    other=/usr/local
-fi
-other_stage=$(mktemp -d)
-trap 'rm -rf "$stage" "$other_stage"' EXIT
-DESTDIR=$other_stage cmake --install "$build" --prefix "$other" >/dev/null
-if [ "$other" = "/usr" ]; then
-    other_sysconf=/etc
-else
-    other_sysconf=$other/etc
-fi
-need "$other_stage$other/bin/latch"
-need "$other_stage$other_sysconf/pam.d/latch"
-need "$other_stage$other_sysconf/xdg/latch/config.yaml"
-need "$other_stage$other_sysconf/xdg/autostart/io.github.tsimonq2.latch.desktop"
-case $unitdir in
-    /*) other_unit=$other_stage$other/lib/systemd/user ;;
-    *) other_unit=$other_stage$other/$unitdir ;;
-esac
-need "$other_unit/latch.service"
-other_exec=$(grep '^ExecStart=' "$other_unit/latch.service")
-case $other_exec in
-    "ExecStart=$other/bin/latch daemon") ;;
-    *)
-        echo "ExecStart did not follow --prefix $other: $other_exec" >&2
-        exit 1
-        ;;
-esac
-if [ -e "$other_stage$sysconf/pam.d/latch" ] && [ "$other_sysconf" != "$sysconf" ]; then
-    echo "PAM file stayed at the configure prefix after --prefix $other" >&2
-    exit 1
-fi
+[ "$prefix" != /usr ] || other=/usr/local
+for to in "$prefix" "$other"; do
+    stage=$root/full-$(echo "$to" | tr / -)
+    DESTDIR=$stage cmake --install "$build" --prefix "$to" >/dev/null
+    bin=$(under "$to" "$bindir")
+    [ -x "$stage$bin/latch" ] || fail "no executable $stage$bin/latch"
+    units=$unitdir
+    if [ "$to" != "$prefix" ] && [ "$unitdir_chosen" != ON ]; then
+        units=lib/systemd/user
+    fi
+    check_script "$stage" "$(sysconf_for "$to" "$sysconfdir")" "$(under "$to" "$units")" "\"$bin/latch\""
+    # The manifest names every installed file and nothing else.
+    tr -d '\r' <"$build/install_manifest.txt" | sed '/^$/d' | sort >"$root/manifest"
+    (cd "$stage" && find . -type f | sed 's/^\.//' | sort) >"$root/installed"
+    sed "s|^$stage||" "$root/manifest" | sort | diff - "$root/installed" >&2 || fail "the manifest does not match $to"
+done
 
-if [ -n "$source_dir" ]; then
-    sys_build=$(mktemp -d)
-    trap 'rm -rf "$stage" "$other_stage" "$sys_build"' EXIT
-    cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build/CMakeCache.txt" | head -n 1)
-    cc=$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$build/CMakeCache.txt" | head -n 1)
-    cmake -S "$source_dir" -B "$sys_build" -DCMAKE_BUILD_TYPE=Debug \
-        -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/opt/latch-sysconf \
-        ${cc:+-DCMAKE_C_COMPILER=$cc} ${cxx:+-DCMAKE_CXX_COMPILER=$cxx} >/dev/null
-    cmake --build "$sys_build" -j"$(nproc)" >/dev/null
-    sys_stage=$(mktemp -d)
-    trap 'rm -rf "$stage" "$other_stage" "$sys_build" "$sys_stage"' EXIT
-    DESTDIR=$sys_stage cmake --install "$sys_build" --prefix /usr >/dev/null
-    need "$sys_stage/opt/latch-sysconf/pam.d/latch"
-    need "$sys_stage/opt/latch-sysconf/xdg/latch/config.yaml"
-    need "$sys_stage/opt/latch-sysconf/xdg/autostart/io.github.tsimonq2.latch.desktop"
-    if [ -e "$sys_stage/etc/pam.d/latch" ]; then
-        echo "explicit sysconfdir was replaced with /etc" >&2
-        exit 1
+# Other configurations. Only the install script depends on them, so there is no
+# need to build. Usage: variant NAME CMAKE_ARGS...
+cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build/CMakeCache.txt" | head -n 1)
+cc=$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$build/CMakeCache.txt" | head -n 1)
+variant() {
+    name=$1
+    shift
+    cmake -S "$source_dir" -B "$root/$name" -DCMAKE_BUILD_TYPE=Debug \
+        ${cc:+-DCMAKE_C_COMPILER=$cc} ${cxx:+-DCMAKE_CXX_COMPILER=$cxx} "$@" >/dev/null
+}
+# install_variant NAME PREFIX STAGE
+install_variant() {
+    DESTDIR=$3 cmake "-DCMAKE_INSTALL_PREFIX=$2" -P "$root/$1/latch_install.cmake" >/dev/null
+}
+
+variant relative -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_SYSCONFDIR=conf -DCMAKE_INSTALL_BINDIR=sbin
+install_variant relative /usr/local "$root/r1"
+check_script "$root/r1" /usr/local/conf /usr/local/lib/systemd/user '"/usr/local/sbin/latch"'
+install_variant relative /usr/ "$root/r2"
+check_script "$root/r2" /conf /usr/lib/systemd/user '"/usr/sbin/latch"'
+install_variant relative /opt/latch "$root/r3"
+check_script "$root/r3" /conf/opt/latch /opt/latch/lib/systemd/user '"/opt/latch/sbin/latch"'
+install_variant relative '/srv/a "b" 5%' "$root/r4"
+check_script "$root/r4" '/srv/a "b" 5%/conf' '/srv/a "b" 5%/lib/systemd/user' '"/srv/a \"b\" 5%%/sbin/latch"'
+
+variant absolute -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/opt/latch-sysconf \
+    -DLATCH_SYSTEMD_USER_UNIT_DIR=/etc/systemd/user
+for to in /usr /opt/latch; do
+    stage=$root/absolute-$(echo "$to" | tr / -)
+    install_variant absolute "$to" "$stage"
+    check_script "$stage" /opt/latch-sysconf /etc/systemd/user "\"$to/bin/latch\""
+done
+
+# systemd must find the installed file behind the quoted path. The unquoted path
+# shows that this check notices a wrong one.
+if command -v systemd-analyze >/dev/null 2>&1; then
+    home="$root/unit dir 5%"
+    install_variant relative "$home" ""
+    mkdir -p "$home/sbin" "$root/run"
+    printf '#!/bin/sh\n' >"$home/sbin/latch"
+    chmod +x "$home/sbin/latch"
+    unit="$home/lib/systemd/user/latch.service"
+    verify() { XDG_RUNTIME_DIR="$root/run" systemd-analyze --user --man=no verify "$1" >"$root/verify" 2>&1; }
+    if ! verify "$unit"; then
+        cat "$root/verify" >&2
+        fail "systemd does not accept the unit"
+    fi
+    mkdir "$root/bad"
+    sed "s|^ExecStart=.*|ExecStart=$home/sbin/latch daemon|" "$unit" >"$root/bad/latch.service"
+    if verify "$root/bad/latch.service"; then
+        fail "systemd-analyze did not notice an unquoted path"
     fi
 fi
 
