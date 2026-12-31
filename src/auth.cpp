@@ -220,13 +220,17 @@ bool pam_service_present(std::string_view service)
         return false;
     }
     const std::filesystem::path name{std::string(service)};
+    const auto present = [](const std::filesystem::path& path) {
+        std::error_code ec;
+        return std::filesystem::exists(path, ec) && !ec;
+    };
     if (const char* wrapper = std::getenv("PAM_WRAPPER_SERVICE_DIR"); wrapper != nullptr && wrapper[0] != '\0') {
-        if (std::filesystem::exists(std::filesystem::path(wrapper) / name)) {
+        if (present(std::filesystem::path(wrapper) / name)) {
             return true;
         }
     }
-    if (std::filesystem::exists(std::filesystem::path("/etc/pam.d") / name) ||
-        std::filesystem::exists(std::filesystem::path("/usr/lib/pam.d") / name)) {
+    if (present(std::filesystem::path("/etc/pam.d") / name) ||
+        present(std::filesystem::path("/usr/lib/pam.d") / name)) {
         return true;
     }
     return pam_conf_has_service("/etc/pam.conf", service);

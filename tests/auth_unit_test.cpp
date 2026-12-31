@@ -99,6 +99,9 @@ int main()
     CHECK(!latch::valid_pam_service_name("../nope"));
     CHECK(latch::valid_pam_service_name("latch"));
     CHECK(!latch::pam_service_present("latch-service-that-does-not-exist"));
+    const std::string too_long(256, 'a');
+    CHECK(latch::valid_pam_service_name(too_long));
+    CHECK(!latch::pam_service_present(too_long));
     CHECK(latch::pam_service_present("latch") ==
           (std::filesystem::exists("/etc/pam.d/latch") || std::filesystem::exists("/usr/lib/pam.d/latch")));
 
