@@ -29,4 +29,8 @@ printf '/\n' >"$LATCH_DISPLAY_PATH_FILE"
 unset LATCH_EXPECT_SESSION
 "$test_bin"
 
+printf '%s\n' /org/freedesktop/login1/session/_1 >"$LATCH_DISPLAY_PATH_FILE"
+export LATCH_HINT_DELAY=3
+"$test_bin"
+
 echo "logind display fallback ok"

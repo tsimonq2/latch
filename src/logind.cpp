@@ -3,6 +3,7 @@
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusReply>
 #include <QDBusUnixFileDescriptor>
@@ -60,11 +61,13 @@ bool SystemLogin1::inhibit(std::string_view what)
     if (!bus.isConnected()) {
         return false;
     }
-    QDBusInterface manager(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
-                           QStringLiteral("org.freedesktop.login1.Manager"), bus);
     const QString which = QString::fromUtf8(what.data(), static_cast<qsizetype>(what.size()));
-    QDBusMessage reply = manager.call(QStringLiteral("Inhibit"), which, QStringLiteral("latch"),
-                                      QStringLiteral("Lock before sleep or shutdown"), QStringLiteral("delay"));
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("Inhibit"));
+    call << which << QStringLiteral("latch") << QStringLiteral("Lock before sleep or shutdown")
+         << QStringLiteral("delay");
+    QDBusMessage reply = bus.call(call, QDBus::Block, 1000);
     if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
         return false;
     }
@@ -90,27 +93,39 @@ QString SystemLogin1::session_path() const
     if (!bus.isConnected()) {
         return {};
     }
-    QDBusInterface manager(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
-                           QStringLiteral("org.freedesktop.login1.Manager"), bus);
     if (const char* id = std::getenv("XDG_SESSION_ID"); id != nullptr && id[0] != '\0') {
-        QDBusReply<QDBusObjectPath> session = manager.call(QStringLiteral("GetSession"), QString::fromLocal8Bit(id));
-        if (session.isValid() && !session.value().path().isEmpty()) {
-            return session.value().path();
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("GetSession"));
+        call << QString::fromLocal8Bit(id);
+        const QDBusMessage reply = bus.call(call, QDBus::Block, 1000);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            const QString path = reply.arguments().at(0).value<QDBusObjectPath>().path();
+            if (!path.isEmpty() && path != QLatin1String("/")) {
+                return path;
+            }
         }
     }
-    QDBusReply<QDBusObjectPath> by_pid =
-        manager.call(QStringLiteral("GetSessionByPID"), static_cast<uint32_t>(getpid()));
-    if (by_pid.isValid() && !by_pid.value().path().isEmpty()) {
-        return by_pid.value().path();
+    QDBusMessage by_pid_call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("GetSessionByPID"));
+    by_pid_call << static_cast<uint32_t>(getpid());
+    const QDBusMessage by_pid = bus.call(by_pid_call, QDBus::Block, 1000);
+    if (by_pid.type() == QDBusMessage::ReplyMessage && !by_pid.arguments().isEmpty()) {
+        const QString path = by_pid.arguments().at(0).value<QDBusObjectPath>().path();
+        if (!path.isEmpty() && path != QLatin1String("/")) {
+            return path;
+        }
     }
-    QDBusInterface user(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1/user/self"),
-                        QStringLiteral("org.freedesktop.DBus.Properties"), bus);
-    QDBusReply<QDBusVariant> display =
-        user.call(QStringLiteral("Get"), QStringLiteral("org.freedesktop.login1.User"), QStringLiteral("Display"));
-    if (!display.isValid()) {
+    QDBusMessage display_call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1/user/self"),
+        QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+    display_call << QStringLiteral("org.freedesktop.login1.User") << QStringLiteral("Display");
+    const QDBusMessage display = bus.call(display_call, QDBus::Block, 1000);
+    if (display.type() != QDBusMessage::ReplyMessage || display.arguments().isEmpty()) {
         return {};
     }
-    auto argument = display.value().variant().value<QDBusArgument>();
+    auto argument = display.arguments().at(0).value<QDBusVariant>().variant().value<QDBusArgument>();
     if (argument.currentType() != QDBusArgument::StructureType) {
         return {};
     }
@@ -128,9 +143,11 @@ void SystemLogin1::set_locked(bool locked)
         return;
     }
     auto bus = QDBusConnection::systemBus();
-    QDBusInterface object(QStringLiteral("org.freedesktop.login1"), path,
-                          QStringLiteral("org.freedesktop.login1.Session"), bus);
-    object.call(QStringLiteral("SetLockedHint"), locked);
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), path, QStringLiteral("org.freedesktop.login1.Session"),
+        QStringLiteral("SetLockedHint"));
+    call << locked;
+    (void)bus.send(call);
 }
 
 void SystemLogin1::emit_unlock()
@@ -140,9 +157,10 @@ void SystemLogin1::emit_unlock()
         return;
     }
     auto bus = QDBusConnection::systemBus();
-    QDBusInterface object(QStringLiteral("org.freedesktop.login1"), path,
-                          QStringLiteral("org.freedesktop.login1.Session"), bus);
-    object.call(QStringLiteral("Unlock"));
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), path, QStringLiteral("org.freedesktop.login1.Session"),
+        QStringLiteral("Unlock"));
+    (void)bus.call(call, QDBus::Block, 1000);
 }
 
 } // namespace latch

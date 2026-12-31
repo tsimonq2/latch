@@ -163,11 +163,11 @@ void SessionDaemon::on_child_ready()
     awaiting_ready_ = false;
     recovering_ = false;
     locked_ = true;
-    login_.set_locked(true);
     if (release_pending_) {
         drop();
         release_pending_ = false;
     }
+    login_.set_locked(true);
 }
 
 void SessionDaemon::on_child_exited()

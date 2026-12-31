@@ -3,6 +3,7 @@
 
 import os
 import sys
+import time
 
 import dbus
 import dbus.service
@@ -42,6 +43,17 @@ class Login1(dbus.service.Object):
         pass
 
 
+class Session(dbus.service.Object):
+    def __init__(self, bus, path):
+        super().__init__(bus, path)
+
+    @dbus.service.method("org.freedesktop.login1.Session", in_signature="b", out_signature="")
+    def SetLockedHint(self, locked):
+        delay = float(os.environ.get("LATCH_HINT_DELAY", "0"))
+        if delay > 0:
+            time.sleep(delay)
+
+
 class User(dbus.service.Object):
     def __init__(self, bus):
         super().__init__(bus, "/org/freedesktop/login1/user/self")
@@ -62,6 +74,7 @@ def main():
     bus = dbus.SystemBus()
     login = Login1(bus)
     user = User(bus)
+    session = Session(bus, "/org/freedesktop/login1/session/_1")
     loop = GLib.MainLoop()
 
     def maybe_sleep():

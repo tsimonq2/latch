@@ -4,6 +4,7 @@
 #include <chrono>
 #include <expected>
 #include <iostream>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -22,14 +23,20 @@ public:
     {
         ++releases;
         held = false;
+        order.push_back("release");
     }
-    void set_locked(bool locked) override { hint = locked; }
+    void set_locked(bool locked) override
+    {
+        hint = locked;
+        order.push_back(locked ? "hint-true" : "hint-false");
+    }
 
     int inhibits = 0;
     int releases = 0;
     bool held = false;
     bool hint = false;
     std::string last_what;
+    std::vector<std::string> order;
 };
 
 void test_sleep_waits_for_ready()
@@ -46,6 +53,9 @@ void test_sleep_waits_for_ready()
     CHECK(!login.held);
     CHECK(login.releases == 1);
     CHECK(login.hint);
+    CHECK(login.order.size() >= 2);
+    CHECK(login.order[login.order.size() - 2] == "release");
+    CHECK(login.order.back() == "hint-true");
     daemon.on_prepare_sleep(false, true);
     CHECK(login.held);
     CHECK(spawned == 1);
