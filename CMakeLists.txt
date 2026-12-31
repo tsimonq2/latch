@@ -213,6 +213,17 @@ add_test(NAME direct_lock COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_lo
 set_tests_properties(direct_lock PROPERTIES TIMEOUT 60)
 add_test(NAME sway_lock COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/sway_lock.sh $<TARGET_FILE:latch>)
 set_tests_properties(sway_lock PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+if(PAM_WRAPPER AND PAM_MATRIX)
+    set(LATCH_PAM_PRELOAD "${PAM_WRAPPER}")
+    if(LATCH_SANITIZERS AND EXISTS "${LATCH_ASAN_LIB}")
+        set(LATCH_PAM_PRELOAD "${LATCH_ASAN_LIB}:${PAM_WRAPPER}")
+    endif()
+    add_test(NAME sway_screen COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/sway_screen.sh $<TARGET_FILE:latch>
+             ${LATCH_PAM_PRELOAD} ${PAM_MATRIX})
+else()
+    add_test(NAME sway_screen COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/sway_screen.sh $<TARGET_FILE:latch>)
+endif()
+set_tests_properties(sway_screen PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_test(NAME sleep_retry COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/sleep_retry.sh $<TARGET_FILE:latch>)
 set_tests_properties(sleep_retry PROPERTIES TIMEOUT 20)
 
