@@ -68,6 +68,7 @@ struct Client {
     wl_keyboard* keyboard = nullptr;
     ext_session_lock_manager_v1* manager = nullptr;
     ext_session_lock_v1* lock = nullptr;
+    uint32_t lock_id = 0;
     xkb_context* xkb = nullptr;
     xkb_keymap* keymap = nullptr;
     struct xkb_state* key_state = nullptr;
@@ -641,6 +642,7 @@ void unlock_now(Client& client)
         repaint(client);
         return;
     }
+    client.lock_id = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(client.lock));
     ext_session_lock_v1_unlock_and_destroy(client.lock);
     client.lock = nullptr;
     destroy_roles(client);
@@ -1150,6 +1152,25 @@ void on_global_remove(void* data, wl_registry*, uint32_t name)
 
 const wl_registry_listener kRegistryListener{on_global, on_global_remove};
 
+bool unlock_protocol_accepted(Client& client)
+{
+    if (!client.machine.unlock_was_sent() || client.display == nullptr) {
+        return false;
+    }
+    if (wl_display_get_error(client.display) != EPROTO) {
+        return false;
+    }
+    const wl_interface* interface = nullptr;
+    uint32_t id = 0;
+    const uint32_t code = wl_display_get_protocol_error(client.display, &interface, &id);
+    // unlock_and_destroy is a destructor, so libwayland may report a null
+    // interface and id 0 after the proxy is already gone. The saved id still
+    // identifies the lock object that was destroyed for this unlock.
+    const bool lock_object = id == client.lock_id || id == 0;
+    const bool lock_interface = interface == nullptr || interface == &ext_session_lock_v1_interface;
+    return code == 1 && lock_object && lock_interface && client.lock_id != 0;
+}
+
 void sync_unlock(Client& client)
 {
     if (!client.needs_unlock_sync || client.display == nullptr) {
@@ -1157,8 +1178,7 @@ void sync_unlock(Client& client)
     }
     const int synced = wl_display_roundtrip(client.display);
     if (synced < 0 && !client.saw_finished) {
-        const int err = wl_display_get_error(client.display);
-        if (client.machine.unlock_was_sent() && err == EPROTO) {
+        if (unlock_protocol_accepted(client)) {
             client.machine.unlock_already_gone();
             client.code = 0;
         } else {
@@ -1192,6 +1212,7 @@ int run_session(const SessionRequest& request)
         return 3;
     }
     client.lock = ext_session_lock_manager_v1_lock(client.manager);
+    client.lock_id = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(client.lock));
     ext_session_lock_v1_add_listener(client.lock, &kLockListener, &client);
     for (auto& output : client.outputs) {
         make_lock_surface(client, output);
@@ -1222,7 +1243,7 @@ int run_session(const SessionRequest& request)
             wl_display_cancel_read(client.display);
         }
         if (wl_display_dispatch_pending(client.display) < 0 && client.running) {
-            if (client.machine.unlock_was_sent()) {
+            if (unlock_protocol_accepted(client)) {
                 client.machine.unlock_already_gone();
                 client.code = 0;
             } else {

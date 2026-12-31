@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -40,6 +41,9 @@ struct Mock {
     bool seat_replaced = false;
     bool drop_frames = false;
     bool dismiss_notice = false;
+    int unlock_error = 0;
+    bool unlock_disconnect = false;
+    wl_client* lock_client = nullptr;
     bool notice_key_sent = false;
     std::atomic<bool> notice_painted{false};
     std::chrono::steady_clock::time_point notice_at{};
@@ -309,8 +313,21 @@ void lock_get_surface(wl_client* client, wl_resource* resource, uint32_t id, wl_
 void lock_unlock(wl_client*, wl_resource* resource)
 {
     auto* mock = mock_from(resource);
-    mock->unlocked = true;
     mock->unlocked_at = std::chrono::steady_clock::now();
+    if (mock->unlock_disconnect && mock->lock_client != nullptr) {
+        mock->unlocked = false;
+        const int fd = wl_client_get_fd(mock->lock_client);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+        }
+        return;
+    }
+    if (mock->unlock_error != 0) {
+        mock->unlocked = false;
+        wl_resource_post_error(resource, static_cast<uint32_t>(mock->unlock_error), "unlock rejected");
+        return;
+    }
+    mock->unlocked = true;
     mock->lock_resource = nullptr;
     wl_resource_destroy(resource);
 }
@@ -325,6 +342,7 @@ void manager_destroy(wl_client*, wl_resource* resource)
 void manager_lock(wl_client* client, wl_resource* resource, uint32_t id)
 {
     auto* mock = mock_from(resource);
+    mock->lock_client = client;
     wl_resource* lock = wl_resource_create(client, &ext_session_lock_v1_interface, 1, id);
     wl_resource_set_implementation(lock, &kLock, mock, nullptr);
     if (mock->lock_resource) {
@@ -747,6 +765,38 @@ void test_expiry_notice_hold(bool dismiss, bool drop_frames)
     std::filesystem::remove_all(runtime);
 }
 
+void test_unlock_protocol(int unlock_error, bool disconnect, int expect_code, bool expect_unlock)
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.unlock_error = unlock_error;
+    mock.unlock_disconnect = disconnect;
+    mock.start(runtime);
+    bool unlocked_cb = false;
+    latch::SessionRequest request;
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
+    request.on_unlock = [&] { unlocked_cb = true; };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    const int code = latch::run_session(request);
+    CHECK(code == expect_code);
+    CHECK(unlocked_cb == expect_unlock);
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -779,6 +829,10 @@ int main()
     test_expiry_notice_hold(false, false);
     test_expiry_notice_hold(true, false);
     test_expiry_notice_hold(false, true);
+    test_unlock_protocol(0, false, 0, true);
+    test_unlock_protocol(1, false, 0, true);
+    test_unlock_protocol(2, false, 2, false);
+    test_unlock_protocol(0, true, 2, false);
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
