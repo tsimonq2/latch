@@ -23,6 +23,8 @@
 #include <filesystem>
 #include <iostream>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -42,6 +44,15 @@ struct Mock {
     bool seat_replaced = false;
     bool drop_frames = false;
     bool dismiss_notice = false;
+    bool hotplug_during_notice = false;
+    bool hotplug_done = false;
+    int hotplug_waits = 0;
+    bool commit_before_ack = false;
+    wl_resource* delayed_lock_surface = nullptr;
+    wl_resource* delayed_wl_surface = nullptr;
+    std::unordered_set<wl_resource*> lock_wl_surfaces;
+    std::unordered_set<wl_resource*> acked_wl_surfaces;
+    std::unordered_map<wl_resource*, wl_resource*> lock_to_wl;
     int unlock_error = 0;
     bool unlock_disconnect = false;
     wl_client* lock_client = nullptr;
@@ -123,6 +134,12 @@ Mock* mock_from(wl_resource* resource)
 void surface_commit(wl_client*, wl_resource* resource)
 {
     auto* mock = mock_from(resource);
+    if (mock != nullptr && mock->lock_wl_surfaces.contains(resource) &&
+        !mock->acked_wl_surfaces.contains(resource)) {
+        mock->commit_before_ack = true;
+        wl_resource_post_error(resource, 0, "commit before configure ack");
+        return;
+    }
     const int seen = ++mock->commits;
     if (seen >= mock->output_count && mock->type_password && mock->locked_sent.load() &&
         (!mock->replace_seat || mock->seat_replaced)) {
@@ -298,16 +315,35 @@ void lock_destroy(wl_client*, wl_resource* resource)
     wl_resource_destroy(resource);
 }
 
-void lock_surface_ack(wl_client*, wl_resource*, uint32_t) {}
+void lock_surface_ack(wl_client*, wl_resource* resource, uint32_t)
+{
+    auto* mock = mock_from(resource);
+    if (mock == nullptr) {
+        return;
+    }
+    const auto found = mock->lock_to_wl.find(resource);
+    if (found != mock->lock_to_wl.end() && found->second != nullptr) {
+        mock->acked_wl_surfaces.insert(found->second);
+    }
+}
 
 const struct ext_session_lock_surface_v1_interface kLockSurface{lock_destroy, lock_surface_ack};
 
-void lock_get_surface(wl_client* client, wl_resource* resource, uint32_t id, wl_resource*, wl_resource*)
+void lock_get_surface(wl_client* client, wl_resource* resource, uint32_t id, wl_resource* wl_surface, wl_resource*)
 {
     auto* mock = mock_from(resource);
     wl_resource* surface = wl_resource_create(client, &ext_session_lock_surface_v1_interface, 1, id);
     wl_resource_set_implementation(surface, &kLockSurface, mock, nullptr);
     ++mock->surfaces;
+    if (wl_surface != nullptr) {
+        mock->lock_wl_surfaces.insert(wl_surface);
+        mock->lock_to_wl[surface] = wl_surface;
+    }
+    if (mock->hotplug_during_notice && mock->hotplug_done && mock->delayed_lock_surface == nullptr) {
+        mock->delayed_lock_surface = surface;
+        mock->delayed_wl_surface = wl_surface;
+        return;
+    }
     ext_session_lock_surface_v1_send_configure(surface, 1, 640, 480);
 }
 
@@ -431,6 +467,19 @@ void Mock::loop()
         }
         if (replace_seat && seat_replaced && keyboard != nullptr && type_password && locked_sent.load()) {
             type_secret();
+        }
+        if (hotplug_during_notice && notice_painted.load() && !hotplug_done) {
+            hotplug_done = true;
+            tags.push_back(Tagged{this, &wl_output_interface, &kOutput, "HDMI-A-1", 640, 480});
+            wl_global_create(display, &wl_output_interface, 4, &tags.back(), bind_tagged);
+        }
+        if (delayed_lock_surface != nullptr && hotplug_done && commits.load() > 0) {
+            // Give the client a turn to mishandle the unconfigured surface,
+            // then send the configure the protocol requires.
+            if (++hotplug_waits > 5) {
+                ext_session_lock_surface_v1_send_configure(delayed_lock_surface, 2, 640, 480);
+                delayed_lock_surface = nullptr;
+            }
         }
         if (dismiss_notice && notice_painted.load() && !notice_key_sent && keyboard != nullptr) {
             wl_keyboard_send_key(keyboard, 90, 90, 57, WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -834,6 +883,43 @@ void test_expiry_notice_hold(bool dismiss, bool drop_frames)
     std::filesystem::remove_all(runtime);
 }
 
+void test_notice_hotplug_waits_for_configure()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.hotplug_during_notice = true;
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.authenticate = [](std::string_view password) {
+        latch::AuthReply reply{password == "secret", {}};
+        if (reply.ok) {
+            reply.message = "password expired, change it after unlocking";
+        }
+        return reply;
+    };
+    request.paint = [&mock](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        if (paint.fail_message.find("password expired") != std::string::npos) {
+            mock.notice_painted = true;
+        }
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.hotplug_done);
+    CHECK(!mock.commit_before_ack);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_unlock_protocol(int unlock_error, bool disconnect, int expect_code, bool expect_unlock)
 {
     const auto runtime = make_runtime();
@@ -899,6 +985,7 @@ int main()
     test_expiry_notice_hold(false, false);
     test_expiry_notice_hold(true, false);
     test_expiry_notice_hold(false, true);
+    test_notice_hotplug_waits_for_configure();
     test_unlock_protocol(0, false, 0, true);
     test_unlock_protocol(1, false, 0, true);
     test_unlock_protocol(2, false, 2, false);

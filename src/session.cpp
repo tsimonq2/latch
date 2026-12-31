@@ -52,6 +52,8 @@ struct Output {
     Buffer buffer;
     int width = 0;
     int height = 0;
+    bool configured = false;
+    bool committed = false;
 };
 
 struct Client {
@@ -298,7 +300,11 @@ bool commit_frame(Client& client, Output& output, int width, int height)
         wl_surface_damage(output.surface, 0, 0, width, height);
     }
     wl_surface_commit(output.surface);
-    return client.machine.commit(output.id, width, height, false);
+    const bool committed = client.machine.commit(output.id, width, height, false);
+    if (committed) {
+        output.committed = true;
+    }
+    return committed;
 }
 
 void repaint(Client& client)
@@ -419,6 +425,10 @@ void destroy_lock_role(Output& output)
         wl_surface_destroy(output.surface);
         output.surface = nullptr;
     }
+    output.configured = false;
+    output.committed = false;
+    output.width = 0;
+    output.height = 0;
 }
 
 void destroy_roles(Client& client)
@@ -472,6 +482,7 @@ void configure_surface(void* data, ext_session_lock_surface_v1* surface, uint32_
             return;
         }
         ext_session_lock_surface_v1_ack_configure(surface, serial);
+        output.configured = true;
         if (!commit_frame(*client, output, output.width, output.height)) {
             finish(*client, client->machine.exit_code().value_or(2));
             return;
@@ -603,7 +614,7 @@ void wait_for_present(Client& client)
     }
     drop_frame_callbacks(client);
     for (auto& output : client.outputs) {
-        if (output.surface == nullptr) {
+        if (output.surface == nullptr || !output.configured || !output.committed) {
             continue;
         }
         wl_callback* callback = wl_surface_frame(output.surface);
