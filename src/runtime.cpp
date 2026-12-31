@@ -407,6 +407,10 @@ private:
     {
         child_ready_timer_.stop();
         retire_ready();
+        if (daemon_.release_pending()) {
+            std::cerr << "latch: locker could not start before sleep; releasing sleep delay\n";
+            daemon_.on_ready_timeout();
+        }
         if (recovering_) {
             daemon_.on_spawn_failed();
             if (daemon_.on_child_crashed()) {
@@ -421,6 +425,10 @@ private:
             return;
         }
         daemon_.on_child_exited();
+        if (daemon_.release_pending()) {
+            std::cerr << "latch: locker could not start before sleep; releasing sleep delay\n";
+            daemon_.on_ready_timeout();
+        }
         finish_lock_clients("ERR lock failed\n");
     }
 
@@ -455,7 +463,9 @@ private:
         child_pid_ = -1;
         pidfd_.reset();
         stop_poll_timer();
-        ready_timer_.stop();
+        if (!daemon_.release_pending()) {
+            ready_timer_.stop();
+        }
         child_ready_timer_.stop();
         if (unlocked && was_covered && !recovering_) {
             recovering_ = false;
@@ -475,6 +485,23 @@ private:
                 recovery_armed_ = false;
                 schedule_recovery_retry(10000);
             }
+            return;
+        }
+        if (daemon_.release_pending() && !was_covered) {
+            daemon_.on_child_exited();
+            finish_lock_clients("ERR lock failed\n");
+            QTimer::singleShot(250, this, [this] {
+                if (!daemon_.release_pending() || child_pid_ > 0 || daemon_.covered()) {
+                    return;
+                }
+                daemon_.on_lock_request();
+                if (child_pid_ > 0) {
+                    start_recovery_watch();
+                    return;
+                }
+                std::cerr << "latch: locker exited before the screen was covered; releasing sleep delay\n";
+                daemon_.on_ready_timeout();
+            });
             return;
         }
         if (retiring_ || recovering_) {
@@ -621,6 +648,7 @@ private:
             _exit(127);
         }
         close(pipe_fd[1]);
+        std::cerr << "latch: spawn locker\n";
         watch_child(pid);
         ready_fd_.reset(pipe_fd[0]);
         ready_note_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);

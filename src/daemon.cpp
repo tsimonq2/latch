@@ -207,6 +207,7 @@ bool SessionDaemon::on_child_crashed()
 void SessionDaemon::on_ready_timeout()
 {
     if (release_pending_) {
+        std::cerr << "latch: screen was not covered before sleep; releasing sleep delay\n";
         drop();
         release_pending_ = false;
     }

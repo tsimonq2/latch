@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Private-bus login1 stand-in for sleep-inhibitor tests."""
+
+import os
+import sys
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+
+inhibitor_read = None
+inhibitor_write = None
+
+
+class Login1(dbus.service.Object):
+    def __init__(self, bus):
+        name = dbus.service.BusName("org.freedesktop.login1", bus)
+        super().__init__(bus, "/org/freedesktop/login1", bus_name=name)
+
+    @dbus.service.method("org.freedesktop.login1.Manager", in_signature="ssss", out_signature="h")
+    def Inhibit(self, what, who, why, mode):
+        global inhibitor_read, inhibitor_write
+        inhibitor_read, inhibitor_write = os.pipe()
+        path = os.environ["LATCH_INHIBIT_FD_FILE"]
+        with open(path, "w", encoding="utf-8") as out:
+            out.write(str(inhibitor_read))
+        return dbus.types.UnixFd(inhibitor_write)
+
+    @dbus.service.method("org.freedesktop.login1.Manager", in_signature="s", out_signature="o")
+    def GetSession(self, session_id):
+        raise dbus.exceptions.DBusException("no session", name="org.freedesktop.login1.NoSession")
+
+    @dbus.service.method("org.freedesktop.login1.Manager", in_signature="u", out_signature="o")
+    def GetSessionByPID(self, pid):
+        raise dbus.exceptions.DBusException("no session", name="org.freedesktop.login1.NoSession")
+
+    @dbus.service.signal("org.freedesktop.login1.Manager", signature="b")
+    def PrepareForSleep(self, starting):
+        pass
+
+
+def main():
+    bus = dbus.SystemBus()
+    login = Login1(bus)
+    loop = GLib.MainLoop()
+
+    def maybe_sleep():
+        trigger = os.environ.get("LATCH_SLEEP_TRIGGER")
+        if trigger and os.path.exists(trigger):
+            login.PrepareForSleep(True)
+            return False
+        return True
+
+    GLib.timeout_add(50, maybe_sleep)
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
