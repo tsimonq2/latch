@@ -45,6 +45,7 @@ struct Mock {
     wl_resource* lock_resource = nullptr;
     wl_resource* keyboard = nullptr;
     std::string keymap;
+    std::vector<uint32_t> keys;
     int surfaces = 0;
     std::thread thread;
     struct Tagged {
@@ -65,17 +66,19 @@ struct Mock {
             std::cerr << "mock: add_socket failed\n";
         }
         setenv("WAYLAND_DISPLAY", "wayland-latch", 1);
-        xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        xkb_keymap* map = xkb_keymap_new_from_names(context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if (map) {
-            char* text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
-            if (text) {
-                keymap = text;
-                free(text);
+        if (keymap.empty()) {
+            xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+            xkb_keymap* map = xkb_keymap_new_from_names(context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+            if (map) {
+                char* text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+                if (text) {
+                    keymap = text;
+                    free(text);
+                }
+                xkb_keymap_unref(map);
             }
-            xkb_keymap_unref(map);
+            xkb_context_unref(context);
         }
-        xkb_context_unref(context);
         add_globals();
         thread = std::thread([this] { loop(); });
     }
@@ -351,11 +354,13 @@ void Mock::type_secret()
     // skip enter when we have no surface resource handy: send keys anyway
     // after a dummy enter is impossible. Create enter only if we stored one.
     wl_array_release(&empty);
-    const uint32_t keys[] = {31, 18, 46, 19, 18, 20, 28};
+    const uint32_t fallback[] = {31, 18, 46, 19, 18, 20, 28};
+    const uint32_t* sequence = keys.empty() ? fallback : keys.data();
+    const std::size_t count = keys.empty() ? sizeof fallback / sizeof fallback[0] : keys.size();
     uint32_t serial = 1;
-    for (uint32_t key : keys) {
-        wl_keyboard_send_key(keyboard, serial, serial, key, WL_KEYBOARD_KEY_STATE_PRESSED);
-        wl_keyboard_send_key(keyboard, serial + 1, serial, key, WL_KEYBOARD_KEY_STATE_RELEASED);
+    for (std::size_t i = 0; i < count; ++i) {
+        wl_keyboard_send_key(keyboard, serial, serial, sequence[i], WL_KEYBOARD_KEY_STATE_PRESSED);
+        wl_keyboard_send_key(keyboard, serial + 1, serial, sequence[i], WL_KEYBOARD_KEY_STATE_RELEASED);
         serial += 2;
     }
 }
@@ -513,6 +518,61 @@ void test_failed_auth_notify_still_unlocks()
     std::filesystem::remove_all(runtime);
 }
 
+std::string long_key_keymap()
+{
+    const std::string symbols = "key <Q> { [ { a, b, c, d, e, f, g, h, i, j } ] };\n";
+    std::string wide = "key <W> { [ { ";
+    const char* letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    for (int i = 0; letters[i] != '\0'; ++i) {
+        if (i != 0) {
+            wide += ", ";
+        }
+        wide += letters[i];
+    }
+    wide += " } ] };\n";
+    return "xkb_keymap {\n"
+           "xkb_keycodes \"latch\" { minimum = 8; maximum = 255; <Q> = 24; <W> = 25; <RTRN> = 36; };\n"
+           "xkb_types \"latch\" { include \"complete\" };\n"
+           "xkb_compatibility \"latch\" { include \"complete\" };\n"
+           "xkb_symbols \"latch\" {\n" +
+           symbols + wide +
+           "key <RTRN> { [ Return ] };\n"
+           "};\n"
+           "};\n";
+}
+
+void test_long_key_utf8()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.keymap = long_key_keymap();
+    mock.keys = {16, 17, 28};
+    mock.start(runtime);
+    const std::string expect =
+        std::string("abcdefghij") + "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    latch::SessionRequest request;
+    request.authenticate = [expect](std::string_view password) {
+        return latch::AuthReply{password == expect, {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(expect.size() > 64);
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -538,6 +598,7 @@ int main()
     test_round_trip(false, true);
     test_failed_ready_write_still_unlocks();
     test_failed_auth_notify_still_unlocks();
+    test_long_key_utf8();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

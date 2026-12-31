@@ -698,6 +698,78 @@ bool control_held(const Client& client)
            xkb_state_mod_name_is_active(client.key_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) == 1;
 }
 
+class MappedUtf8 {
+public:
+    MappedUtf8() = default;
+    MappedUtf8(const MappedUtf8&) = delete;
+    MappedUtf8& operator=(const MappedUtf8&) = delete;
+    ~MappedUtf8() { release(); }
+
+    bool allocate(std::size_t bytes)
+    {
+        release();
+        if (bytes == 0) {
+            return false;
+        }
+        void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) {
+            return false;
+        }
+        data_ = static_cast<char*>(mapped);
+        bytes_ = bytes;
+        (void)mlock(data_, bytes_);
+        return true;
+    }
+
+    char* data() { return data_; }
+    std::size_t bytes() const { return bytes_; }
+
+    void release()
+    {
+        if (data_ == nullptr) {
+            return;
+        }
+        explicit_bzero(data_, bytes_);
+        (void)munlock(data_, bytes_);
+        munmap(data_, bytes_);
+        data_ = nullptr;
+        bytes_ = 0;
+    }
+
+private:
+    char* data_ = nullptr;
+    std::size_t bytes_ = 0;
+};
+
+void append_utf8_from_key(Client& client, xkb_keycode_t key)
+{
+    if (client.key_state == nullptr) {
+        return;
+    }
+    const int needed = xkb_state_key_get_utf8(client.key_state, key, nullptr, 0);
+    if (needed <= 0) {
+        return;
+    }
+    MappedUtf8 text;
+    if (!text.allocate(static_cast<std::size_t>(needed) + 1)) {
+        return;
+    }
+    const int wrote = xkb_state_key_get_utf8(client.key_state, key, text.data(), text.bytes());
+    if (wrote <= 0 || wrote > needed) {
+        return;
+    }
+    if (wrote == 1 && (static_cast<unsigned char>(text.data()[0]) < 0x20 ||
+                       static_cast<unsigned char>(text.data()[0]) == 0x7f)) {
+        return;
+    }
+    client.password.append_utf8(std::string_view(text.data(), static_cast<std::size_t>(wrote)));
+}
+
+void append_key_utf8(Client& client, uint32_t key)
+{
+    append_utf8_from_key(client, key);
+}
+
 void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t size)
 {
     auto* client = static_cast<Client*>(data);
@@ -760,16 +832,7 @@ void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t
         repaint(*client);
         return;
     }
-    char utf8[8] = {};
-    const int n = xkb_state_key_get_utf8(client->key_state, key + 8, utf8, sizeof utf8);
-    if (n == 1 && (static_cast<unsigned char>(utf8[0]) < 0x20 || static_cast<unsigned char>(utf8[0]) == 0x7f)) {
-        explicit_bzero(utf8, sizeof utf8);
-        return;
-    }
-    if (n > 0) {
-        client->password.append_utf8(std::string_view(utf8, static_cast<std::size_t>(n)));
-    }
-    explicit_bzero(utf8, sizeof utf8);
+    append_key_utf8(*client, key + 8);
     repaint(*client);
 }
 
