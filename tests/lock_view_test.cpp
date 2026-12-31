@@ -25,10 +25,12 @@ int main(int argc, char** argv)
     CHECK(view.clock_label()->text() == QStringLiteral("13:45"));
     CHECK(view.password_field()->placeholderText() == QStringLiteral("Phrase"));
     CHECK(view.password_field()->accessibleName() == QStringLiteral("Password"));
-    const int field_y = view.password_field()->y();
+    // Measured in the whole view: the column itself could move.
+    const auto field_top = [&view] { return view.password_field()->mapTo(&view, QPoint(0, 0)).y(); };
+    const int field_y = field_top();
     view.set_failed(true);
     CHECK(view.fail_label()->text() == QStringLiteral("Nope"));
-    CHECK(view.password_field()->y() == field_y);
+    CHECK(field_top() == field_y);
     view.set_failed(true, "Account locked");
     CHECK(view.fail_label()->text() == QStringLiteral("Account locked"));
     view.set_failed(true,
@@ -36,10 +38,10 @@ int main(int argc, char** argv)
                     "before trying the password again.");
     CHECK(view.fail_label()->wordWrap());
     CHECK(view.fail_label()->height() > 20);
-    CHECK(view.password_field()->y() == field_y);
+    CHECK(field_top() == field_y);
     view.set_failed(false);
     CHECK(view.fail_label()->text().isEmpty());
-    CHECK(view.password_field()->y() == field_y);
+    CHECK(field_top() == field_y);
 
     latch::PaintRequest request;
     request.width = 200;
@@ -88,6 +90,7 @@ int main(int argc, char** argv)
     const int center_720 = (span_720.first + span_720.second) / 2;
     CHECK(std::abs(center_720 - 640) <= 8);
     const auto span_1080 = field_span(1920, 1080);
+    CHECK(span_1080.first < span_1080.second);
     CHECK(span_1080.first >= 740);
     CHECK(span_1080.second <= 1180);
     const int center_1080 = (span_1080.first + span_1080.second) / 2;
@@ -117,7 +120,9 @@ int main(int argc, char** argv)
             CHECK(!field.intersects(fail));
             CHECK(bounds.contains(fail));
         }
-        CHECK(!field.intersects(mapped(small.clock_label(), &small)) || !small.clock_label()->isVisible());
+        // The view is never shown, so ask only whether the layout hid the clock.
+        CHECK(!field.intersects(mapped(small.clock_label(), &small)) ||
+              !small.clock_label()->isVisibleTo(&small));
     };
     check_fit(200, 120, false);
     check_fit(360, 240, true);

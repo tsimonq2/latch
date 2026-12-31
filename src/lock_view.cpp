@@ -241,10 +241,16 @@ void LockView::relayout()
         fail_h = std::max(20, fail_->heightForWidth(column_width));
     }
 
-    int block_h = field_y + field_h + (fail_h > 0 ? 8 + fail_h : 0);
+    // Center without the message, so that the field stays where it is when one
+    // appears. Move up only when the message does not fit below the field.
+    const int block_h = field_y + field_h;
     int y = std::max(0, (std::min(height, caps_top) - block_h) / 2);
     if (y + field_y + field_h > height) {
         y = std::max(0, height - field_y - field_h);
+    }
+    if (fail_h > 0) {
+        const int missing = 8 + fail_h - (caps_top - (y + block_h));
+        y = std::max(0, y - std::max(0, missing));
     }
     const int fail_top = y + field_y + field_h + 8;
     if (fail_h > 0) {
