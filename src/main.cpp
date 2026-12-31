@@ -231,5 +231,9 @@ int main(int argc, char** argv)
             login.emit_unlock();
         }
     };
-    return latch::run_session(request);
+    const int code = latch::run_session(request);
+    if (code == 1) {
+        std::cerr << "latch: another locker already holds the session; this one did not lock it\n";
+    }
+    return code;
 }
