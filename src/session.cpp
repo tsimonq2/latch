@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -71,6 +72,7 @@ struct Client {
     std::string auth_message;
     wl_surface* focus = nullptr;
     bool ready_sent = false;
+    bool notice_unlock = false;
     bool running = true;
     bool needs_unlock_sync = false;
     bool saw_finished = false;
@@ -398,6 +400,7 @@ void make_lock_surface(Client& client, Output& output)
 }
 
 void unlock_now(Client& client);
+void request_notice_unlock(Client& client);
 
 void begin_auth(Client& client)
 {
@@ -435,6 +438,8 @@ void begin_auth(Client& client)
             client.failed = true;
             client.fail_message = reply.message;
             repaint(client);
+            request_notice_unlock(client);
+            return;
         }
         unlock_now(client);
         return;
@@ -457,6 +462,62 @@ void begin_auth(Client& client)
     });
 }
 
+void on_frame_done(void* data, wl_callback* callback, uint32_t)
+{
+    auto* left = static_cast<int*>(data);
+    if (*left > 0) {
+        --*left;
+    }
+    wl_callback_destroy(callback);
+}
+
+const wl_callback_listener kFrameListener{on_frame_done};
+
+void wait_for_present(Client& client)
+{
+    if (client.display == nullptr) {
+        return;
+    }
+    int pending = 0;
+    for (auto& output : client.outputs) {
+        if (output.surface == nullptr) {
+            continue;
+        }
+        wl_callback* callback = wl_surface_frame(output.surface);
+        if (callback == nullptr) {
+            continue;
+        }
+        wl_callback_add_listener(callback, &kFrameListener, &pending);
+        ++pending;
+        wl_surface_commit(output.surface);
+    }
+    if (pending == 0) {
+        return;
+    }
+    wl_display_flush(client.display);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (pending > 0 && client.running) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd wait{};
+        wait.fd = wl_display_get_fd(client.display);
+        wait.events = POLLIN;
+        const int ready = poll(&wait, 1, static_cast<int>(std::max<std::int64_t>(1, remain)));
+        if (ready > 0 && (wait.revents & POLLIN) != 0) {
+            if (wl_display_dispatch(client.display) < 0) {
+                break;
+            }
+        } else if (ready == 0) {
+            break;
+        } else if (ready < 0 && errno != EINTR) {
+            break;
+        }
+    }
+}
+
 void unlock_now(Client& client)
 {
     if (!client.machine.request_unlock() || client.lock == nullptr) {
@@ -470,6 +531,11 @@ void unlock_now(Client& client)
     destroy_roles(client);
     client.needs_unlock_sync = true;
     finish(client, 0);
+}
+
+void request_notice_unlock(Client& client)
+{
+    client.notice_unlock = true;
 }
 
 void finish_auth(Client& client)
@@ -492,6 +558,8 @@ void finish_auth(Client& client)
         client.failed = true;
         client.fail_message = client.auth_message;
         repaint(client);
+        request_notice_unlock(client);
+        return;
     }
     unlock_now(client);
 }
@@ -821,6 +889,11 @@ int run_session(const SessionRequest& request)
             finish_auth(client);
         } else if (client.running && waited == 0) {
             repaint(client);
+        }
+        if (client.running && client.notice_unlock) {
+            client.notice_unlock = false;
+            wait_for_present(client);
+            unlock_now(client);
         }
     }
     sync_unlock(client);
