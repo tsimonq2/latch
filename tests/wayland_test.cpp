@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -538,6 +539,74 @@ void test_failed_ready_write_still_unlocks()
     std::filesystem::remove_all(runtime);
 }
 
+void test_full_ready_pipe_still_notifies()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.start(runtime);
+    int ready_pipe[2] = {-1, -1};
+    CHECK(pipe(ready_pipe) == 0);
+    const int flags = fcntl(ready_pipe[1], F_GETFL);
+    CHECK(flags >= 0);
+    CHECK(fcntl(ready_pipe[1], F_SETFL, flags | O_NONBLOCK) == 0);
+    char fill[4096];
+    std::memset(fill, 'x', sizeof fill);
+    while (write(ready_pipe[1], fill, sizeof fill) > 0) {
+    }
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+    std::atomic<bool> notified{false};
+    latch::SessionRequest request;
+    request.ready_fd = ready_pipe[1];
+    request.on_ready = [&] { notified = true; };
+    request.authenticate = [](std::string_view password) {
+        return latch::AuthReply{password == "secret", {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    int code = -1;
+    std::thread session([&] { code = latch::run_session(request); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!notified.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(notified.load());
+    char drain[4096];
+    const int read_flags = fcntl(ready_pipe[0], F_GETFL);
+    CHECK(fcntl(ready_pipe[0], F_SETFL, read_flags | O_NONBLOCK) == 0);
+    bool saw_ready = false;
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!saw_ready && std::chrono::steady_clock::now() < drain_deadline) {
+        const ssize_t got = read(ready_pipe[0], drain, sizeof drain);
+        if (got > 0) {
+            for (ssize_t i = 0; i < got; ++i) {
+                if (drain[i] == '\n') {
+                    saw_ready = true;
+                }
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    CHECK(saw_ready);
+    session.join();
+    CHECK(code == 0);
+    close(ready_pipe[0]);
+    close(ready_pipe[1]);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_failed_auth_notify_still_unlocks()
 {
     const auto runtime = make_runtime();
@@ -821,6 +890,7 @@ int main()
     test_round_trip(true);
     test_round_trip(false, true);
     test_failed_ready_write_still_unlocks();
+    test_full_ready_pipe_still_notifies();
     test_failed_auth_notify_still_unlocks();
     test_long_key_utf8();
     test_dead_key_compose();

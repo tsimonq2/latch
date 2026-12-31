@@ -83,6 +83,7 @@ struct Client {
     std::string auth_message;
     wl_surface* focus = nullptr;
     bool ready_sent = false;
+    bool ready_byte_sent = false;
     bool notice_unlock = false;
     bool notice_painted = false;
     bool notice_dismissed = false;
@@ -362,34 +363,43 @@ bool read_all(int fd, void* data, std::size_t size)
     return true;
 }
 
-void maybe_ready(Client& client)
+void send_ready_byte(Client& client)
 {
-    if (client.ready_sent || !client.machine.secure()) {
+    if (client.ready_byte_sent || client.request.ready_fd < 0) {
         return;
     }
-    if (client.request.ready_fd >= 0) {
-        const char byte = '\n';
-        if (!write_all(client.request.ready_fd, &byte, 1)) {
-            const int saved = errno;
-            if (!client.ready_write_failed) {
-                std::cerr << "latch: failed to write readiness: " << std::strerror(saved) << "\n";
-                client.ready_write_failed = true;
-            }
-            if (saved == EAGAIN || saved == EWOULDBLOCK || saved == EINTR) {
-                return;
-            }
+    const char byte = '\n';
+    if (!write_all(client.request.ready_fd, &byte, 1)) {
+        const int saved = errno;
+        if (!client.ready_write_failed) {
+            std::cerr << "latch: failed to write readiness: " << std::strerror(saved) << "\n";
+            client.ready_write_failed = true;
+        }
+        if (saved == EAGAIN || saved == EWOULDBLOCK || saved == EINTR) {
+            return;
+        }
+        client.ready_byte_sent = true;
+        return;
+    }
+    client.ready_byte_sent = true;
+    const int flags = fcntl(client.request.ready_fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(client.request.ready_fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+void maybe_ready(Client& client)
+{
+    if (!client.machine.secure()) {
+        return;
+    }
+    if (!client.ready_sent) {
+        client.ready_sent = true;
+        if (client.request.on_ready) {
+            client.request.on_ready();
         }
     }
-    client.ready_sent = true;
-    if (client.request.ready_fd >= 0) {
-        const int flags = fcntl(client.request.ready_fd, F_GETFD);
-        if (flags >= 0) {
-            (void)fcntl(client.request.ready_fd, F_SETFD, flags | FD_CLOEXEC);
-        }
-    }
-    if (client.request.on_ready) {
-        client.request.on_ready();
-    }
+    send_ready_byte(client);
 }
 
 void finish(Client& client, int code)
@@ -1255,8 +1265,11 @@ int run_session(const SessionRequest& request)
             (client.auth_done.load(std::memory_order_acquire) ||
              (count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0))) {
             finish_auth(client);
-        } else if (client.running && waited == 0) {
+        } else         if (client.running && waited == 0) {
             repaint(client);
+        }
+        if (client.running && client.ready_sent) {
+            send_ready_byte(client);
         }
         if (client.running && client.notice_unlock) {
             if (!client.notice_painted) {
