@@ -221,8 +221,16 @@ public:
             recovering_ = true;
             daemon_.set_recovering(true);
             locked_since_epoch_ = record ? record->locked_at : 0;
+            if (record && !record->covered && record_is_live(*record)) {
+                // The previous daemon stopped while this locker was starting.
+                // Give it the usual time to cover the screen.
+                adopted_ = true;
+                adopted_start_ = record->start;
+                watch_child(record->pid);
+            }
             daemon_.on_lock_request();
             start_recovery_watch();
+            note_record_change();
         }
     }
 
@@ -242,7 +250,7 @@ private:
     bool adopt_recorded()
     {
         const auto record = read_locker_record();
-        if (!record || record->display != locker_display() || !record_is_live(*record)) {
+        if (!record || !record->covered || record->display != locker_display() || !record_is_live(*record)) {
             return false;
         }
         adopted_ = true;
@@ -252,6 +260,7 @@ private:
         recovery_armed_ = false;
         recovery_delay_ms_ = 250;
         recovery_retry_timer_.stop();
+        child_ready_timer_.stop();
         const long long now = epoch_seconds();
         const long long age = record->locked_at > 0 && now > record->locked_at ? now - record->locked_at : 0;
         daemon_.on_child_adopted(std::chrono::seconds(age));
@@ -464,11 +473,15 @@ private:
     void note_ready()
     {
         daemon_.on_child_ready();
-        if (locked_since_epoch_ <= 0) {
-            locked_since_epoch_ = epoch_seconds();
-        }
-        if (child_pid_ > 0) {
-            record_seen_ = write_locker_record(child_pid_, locked_since_epoch_);
+        const auto record = read_locker_record();
+        if (record && record->covered && record->pid == child_pid_) {
+            locked_since_epoch_ = record->locked_at;
+            record_seen_ = true;
+        } else {
+            if (locked_since_epoch_ <= 0) {
+                locked_since_epoch_ = epoch_seconds();
+            }
+            record_seen_ = child_pid_ > 0 && write_locker_record(child_pid_, locked_since_epoch_);
         }
         recovering_ = false;
         daemon_.set_recovering(false);
@@ -561,6 +574,7 @@ private:
 
     void on_child_ready_timeout()
     {
+        note_record_change();
         if (daemon_.covered() || child_pid_ <= 0) {
             return;
         }
@@ -595,10 +609,14 @@ private:
             return;
         }
         const auto record = read_locker_record();
-        if (!record || record->pid == child_pid_ || record->display != locker_display() || !record_is_live(*record)) {
+        if (!record || !record->covered || record->display != locker_display() || !record_is_live(*record)) {
             return;
         }
-        if (child_pid_ > 0) {
+        if (record->pid == child_pid_ && !adopted_) {
+            // Its ready byte follows.
+            return;
+        }
+        if (child_pid_ > 0 && record->pid != child_pid_) {
             // The compositor grants one lock, so this child does not have it.
             superseded_ = true;
             kill(child_pid_, SIGTERM);
@@ -701,6 +719,7 @@ private:
             }
             return;
         }
+        clear_locker_record(child);
         if (daemon_.release_pending()) {
             daemon_.on_child_exited();
             finish_lock_clients("ERR lock failed\n");
@@ -870,6 +889,7 @@ private:
         close(pipe_fd[1]);
         std::cerr << "latch: spawn locker\n";
         watch_child(pid);
+        (void)write_locker_record(pid, locked_since_epoch_, false);
         ready_fd_.reset(pipe_fd[0]);
         ready_note_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);
         connect(ready_note_, &QSocketNotifier::activated, this, [this] {

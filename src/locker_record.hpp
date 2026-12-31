@@ -16,13 +16,14 @@
 
 namespace latch {
 
-// Names the process that covers the screen, so a daemon that did not start it
-// can still watch it. It is written once the screen is covered and removed
-// only by a real unlock.
+// Names the process that covers the screen, or that is starting to, so a daemon
+// that did not start it can still watch it. A real unlock removes it, and so
+// does a start that failed without taking the lock.
 struct LockerRecord {
     pid_t pid = -1;
     unsigned long long start = 0;
     long long locked_at = 0;
+    bool covered = false;
     std::string display;
 };
 
@@ -93,9 +94,11 @@ inline std::optional<LockerRecord> read_locker_record()
 {
     std::ifstream in(locker_record_path());
     LockerRecord record;
-    if (!(in >> record.pid >> record.start >> record.locked_at) || record.pid <= 0) {
+    std::string state;
+    if (!(in >> record.pid >> record.start >> record.locked_at >> state) || record.pid <= 0) {
         return std::nullopt;
     }
+    record.covered = state == "covered";
     std::getline(in >> std::ws, record.display);
     return record;
 }
@@ -105,16 +108,16 @@ inline bool record_is_live(const LockerRecord& record)
     return same_process(record.pid, record.start);
 }
 
-// Fails when another live locker owns the record. That one covers a different
-// compositor, and losing its record would end its crash recovery.
-inline bool write_locker_record(pid_t pid, long long locked_at)
+// Fails when the record names another live locker that covers a screen. Losing
+// that record would end its crash recovery.
+inline bool write_locker_record(pid_t pid, long long locked_at, bool covered = true)
 {
     const auto path = locker_record_path();
     const auto start = process_start(pid);
     if (path.empty() || !start) {
         return false;
     }
-    if (const auto held = read_locker_record(); held && held->pid != pid && record_is_live(*held)) {
+    if (const auto held = read_locker_record(); held && held->pid != pid && held->covered && record_is_live(*held)) {
         return false;
     }
     (void)mkdir(path.parent_path().c_str(), 0700);
@@ -125,7 +128,7 @@ inline bool write_locker_record(pid_t pid, long long locked_at)
         return false;
     }
     const std::string body = std::to_string(pid) + " " + std::to_string(*start) + " " + std::to_string(locked_at) +
-                             " " + locker_display() + "\n";
+                             (covered ? " covered " : " starting ") + locker_display() + "\n";
     const bool wrote = write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
     const bool closed = close(fd) == 0;
     std::error_code ec;

@@ -238,13 +238,13 @@ int main(int argc, char** argv)
         painted.show_field = resolved.show_field;
         latch::render_lock_frame(colored, painted, pixels, stride);
     };
-    // The daemon records the lockers it starts. A direct lock records itself,
-    // so that a daemon can watch it too.
-    const bool direct = invocation.unlock_fd < 0;
-    request.on_ready = [&login, direct] {
-        if (direct) {
-            (void)latch::write_locker_record(getpid(), latch::epoch_seconds());
-        }
+    // The daemon that started this locker may be gone by now, and a direct lock
+    // never had one. The record lets the next daemon watch it either way. A
+    // replacement keeps the time at which the session was first locked.
+    request.on_ready = [&login] {
+        const auto record = latch::read_locker_record();
+        const bool known = record && record->pid == getpid() && record->locked_at > 0;
+        (void)latch::write_locker_record(getpid(), known ? record->locked_at : latch::epoch_seconds());
         login.set_locked(true);
     };
     request.on_unlock = [&login, config] {

@@ -62,9 +62,11 @@ pids="$pids $!"
 wait_for '"$latch" status 2>/dev/null | grep -q "^OK locked"'
 record=$XDG_RUNTIME_DIR/latch/locker
 [ "$(cut -d" " -f1 "$record")" = "$first" ] || fail "the daemon does not watch the direct locker"
+[ "$(cut -d" " -f4 "$record")" = covered ] || fail "the direct locker did not record its coverage"
 grep -q 'spawn locker' "$root/daemon.log" && fail "the daemon started a second locker"
 kill -9 "$first"
-wait_for '[ "$(cut -d" " -f1 "$record")" != "$first" ]'
+wait_for '[ "$(cut -d" " -f1 "$record")" != "$first" ] && [ "$(cut -d" " -f4 "$record")" = covered ]'
+wait_for '"$latch" status 2>/dev/null | grep -q "^OK locked"'
 second=$(cut -d" " -f1 "$record")
 pids="$pids $second"
 "$latch" status | grep -q '^OK locked' || fail "the session is not covered by the replacement"

@@ -424,6 +424,79 @@ void run_direct_during_recovery_case(bool crash)
     std::filesystem::remove_all(dir, ec);
 }
 
+// The daemon restarts before its locker has covered the screen. The next daemon
+// must keep that locker, and replace it only when it never covers the screen.
+void run_restart_while_starting_case(bool covers)
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "hang-then-ready", 1);
+    const auto count_file = dir / "spawns";
+    setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+    const auto sock = dir / "latch" / "control.sock";
+    const pid_t before = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(before > 0);
+    CHECK(wait_for_socket(sock));
+    const int client = send_lock(sock);
+    CHECK(wait_for_count(count_file, 1, std::chrono::milliseconds(1000)));
+    const auto starting = latch::read_locker_record();
+    CHECK(starting.has_value() && !starting->covered);
+    const pid_t locker = starting ? starting->pid : -1;
+    // Only the daemon stops, as with KillMode=process.
+    signal_child(before, SIGKILL);
+    reap_child(before);
+    close(client);
+    std::error_code ec;
+    std::filesystem::remove(sock, ec);
+
+    const pid_t after = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(after > 0);
+    CHECK(wait_for_socket(sock));
+    CHECK(wait_for_status("OK recovering", std::chrono::milliseconds(500)));
+    CHECK(signal_child(locker, 0));
+    CHECK(read_count(count_file) == 1);
+    if (covers) {
+        CHECK(latch::write_locker_record(locker, latch::epoch_seconds() - 70));
+        CHECK(wait_for_status("OK locked 7", std::chrono::milliseconds(1000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+        CHECK(signal_child(locker, 0));
+        CHECK(read_count(count_file) == 1);
+        latch::clear_locker_record(locker);
+        CHECK(wait_for_status("OK unlocked", std::chrono::milliseconds(1000)));
+    } else {
+        CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(7000)));
+        CHECK(wait_for_status("OK locked", std::chrono::milliseconds(1000)));
+        const auto next = latch::read_locker_record();
+        CHECK(next.has_value() && next->covered && next->pid != locker);
+    }
+    if (before > 0) {
+        kill(-before, SIGKILL);
+    }
+    stop_daemon(after);
+    unsetenv("FAKE_LOCKER_COUNT");
+    std::filesystem::remove_all(dir, ec);
+}
+
+// A locker that fails without taking the lock leaves nothing to recover.
+void run_failed_start_case()
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "exit", 1);
+    const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(daemon > 0);
+    CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "ERR lock failed\n");
+    CHECK(latch::locker_record_absent());
+    stop_daemon(daemon);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -438,6 +511,9 @@ int main(int argc, char** argv)
         run_two_display_case();
         run_direct_during_recovery_case(false);
         run_direct_during_recovery_case(true);
+        run_restart_while_starting_case(true);
+        run_restart_while_starting_case(false);
+        run_failed_start_case();
         return latch_failures == 0 ? 0 : 1;
     }
     run_case("ready", "OK\n", true);
