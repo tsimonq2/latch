@@ -198,16 +198,17 @@ add_test(NAME cli_version COMMAND latch --version)
 set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.0\\.1")
 add_test(NAME cli_config COMMAND latch --print-config)
 add_test(NAME cli_help COMMAND latch --help)
-add_test(NAME cli_missing_config COMMAND latch --config /nonexistent/latch.yaml)
+set(LATCH_EXPECT sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_exit.sh)
+add_test(NAME cli_missing_config COMMAND ${LATCH_EXPECT} 4 "cannot read /nonexistent/latch.yaml"
+         $<TARGET_FILE:latch> --config /nonexistent/latch.yaml)
 set_tests_properties(cli_missing_config PROPERTIES
-    WILL_FAIL TRUE
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
-add_test(NAME cli_bad_fd COMMAND latch --ready-fd 1)
-set_tests_properties(cli_bad_fd PROPERTIES WILL_FAIL TRUE)
-add_test(NAME cli_closed_ready_fd COMMAND latch --ready-fd 99 --require-lock lock)
-set_tests_properties(cli_closed_ready_fd PROPERTIES WILL_FAIL TRUE)
-add_test(NAME cli_missing_pam COMMAND latch --pam-service latch-service-that-does-not-exist --require-lock lock)
-set_tests_properties(cli_missing_pam PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_bad_fd COMMAND ${LATCH_EXPECT} 4 "ready fd must be an integer >= 3"
+         $<TARGET_FILE:latch> --ready-fd 1)
+add_test(NAME cli_closed_ready_fd COMMAND ${LATCH_EXPECT} 4 "ready fd is not a writable pipe"
+         $<TARGET_FILE:latch> --ready-fd 99 --require-lock lock)
+add_test(NAME cli_missing_pam COMMAND ${LATCH_EXPECT} 4 "PAM service latch-service-that-does-not-exist is missing"
+         $<TARGET_FILE:latch> --pam-service latch-service-that-does-not-exist --require-lock lock)
 add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
 add_test(NAME direct_lock COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_lock.sh $<TARGET_FILE:latch>)
 set_tests_properties(direct_lock PROPERTIES TIMEOUT 60)
