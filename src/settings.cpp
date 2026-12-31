@@ -102,9 +102,16 @@ bool* bool_field(Config& config, std::string_view key)
     return nullptr;
 }
 
+// The file that a save must replace, so that a symlink keeps pointing at it.
 std::filesystem::path save_target(std::filesystem::path path)
 {
-    for (int hop = 0; hop < 16; ++hop) {
+    std::error_code existing;
+    if (auto target = std::filesystem::canonical(path, existing); !existing) {
+        return target;
+    }
+    // The target does not exist yet. Follow the links by hand. A ".." must
+    // stay in the path, because it follows the directory a link points to.
+    for (int hop = 0; hop < 40; ++hop) {
         std::error_code ec;
         if (!std::filesystem::is_symlink(path, ec) || ec) {
             return path;
@@ -116,7 +123,7 @@ std::filesystem::path save_target(std::filesystem::path path)
         if (next.is_relative()) {
             next = path.parent_path() / next;
         }
-        path = next.lexically_normal();
+        path = std::move(next);
     }
     return path;
 }

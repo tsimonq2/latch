@@ -139,6 +139,37 @@ int main(int argc, char** argv)
     CHECK(xdg_text.find("Xdg link") != std::string::npos);
 
     {
+        // selected.yaml -> dir/../config.yaml, where dir is itself a link. The
+        // file that was loaded is elsewhere/config.yaml, not config.yaml.
+        const auto tree = root / "dotdot";
+        fs::create_directories(tree / "elsewhere" / "subdir");
+        const std::string unrelated = "version: 1\nui:\n  prompt: \"Unrelated\"\n";
+        write_file(tree / "config.yaml", unrelated);
+        write_file(tree / "elsewhere" / "config.yaml", "version: 1\nui:\n  prompt: \"Loaded\"\n");
+        fs::create_symlink("elsewhere/subdir", tree / "dir");
+        fs::create_symlink("dir/../config.yaml", tree / "selected.yaml");
+        const auto read = [](const fs::path& path) {
+            std::ifstream in(path);
+            return std::string((std::istreambuf_iterator<char>(in)), {});
+        };
+        latch::LoadRequest selected;
+        selected.only_file = tree / "selected.yaml";
+        auto model = latch::SettingsModel::open(selected);
+        CHECK(model.has_value());
+        CHECK(model->desired().ui.prompt == "Loaded");
+        model->desired().ui.prompt = "Saved";
+        CHECK(model->save({}).has_value());
+        CHECK(read(tree / "config.yaml") == unrelated);
+        CHECK(read(tree / "elsewhere" / "config.yaml").find("Saved") != std::string::npos);
+        CHECK(fs::is_symlink(tree / "selected.yaml"));
+        // The same through a target that does not exist yet.
+        fs::remove(tree / "elsewhere" / "config.yaml");
+        CHECK(model->save({}).has_value());
+        CHECK(read(tree / "config.yaml") == unrelated);
+        CHECK(read(tree / "elsewhere" / "config.yaml").find("Saved") != std::string::npos);
+    }
+
+    {
         const auto runtime = root / "run";
         fs::create_directories(runtime);
         fs::permissions(runtime, fs::perms::owner_all);
