@@ -7,7 +7,7 @@ mode=${FAKE_LOCKER_MODE:-exit}
 ready_fd=3
 unlock_fd=4
 if [ -n "${FAKE_LOCKER_PIDFILE:-}" ]; then
-    printf '%s\n' "$" >"$FAKE_LOCKER_PIDFILE"
+    printf '%s\n' "$$" >"$FAKE_LOCKER_PIDFILE"
 fi
 if [ -n "${FAKE_LOCKER_ARGS:-}" ]; then
     printf '%s\n' "$*" >"$FAKE_LOCKER_ARGS"
@@ -54,6 +54,15 @@ case $mode in
         bump_count >/dev/null
         printf '\n' >&"$ready_fd"
         wait_unlock
+        ;;
+    file-unlock)
+        bump_count >/dev/null
+        printf '\n' >&"$ready_fd"
+        while [ ! -e "${FAKE_UNLOCK_TRIGGER:-/nonexistent}" ]; do
+            sleep 0.05
+        done
+        rm -f "$XDG_RUNTIME_DIR/latch/locker"
+        exit 0
         ;;
     crash-slow-unlockable)
         count=$(bump_count)

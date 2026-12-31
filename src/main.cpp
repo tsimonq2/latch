@@ -222,6 +222,10 @@ int main(int argc, char** argv)
     };
     request.on_ready = [&login] { login.set_locked(true); };
     request.on_unlock = [&login, config] {
+        if (const char* runtime = std::getenv("XDG_RUNTIME_DIR"); runtime != nullptr && runtime[0] == '/') {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(runtime) / "latch" / "locker", ec);
+        }
         login.set_locked(false);
         if (config.logind.emit_unlock_signal) {
             login.emit_unlock();

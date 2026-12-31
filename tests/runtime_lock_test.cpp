@@ -421,16 +421,29 @@ int main(int, char**)
         const auto dir = make_runtime_dir();
         CHECK(!dir.empty());
         setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
-        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        setenv("FAKE_LOCKER_MODE", "file-unlock", 1);
+        const auto count_file = dir / "spawns";
+        const auto pid_file = dir / "locker.pid";
+        const auto unlock_file = dir / "unlock";
+        setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+        setenv("FAKE_LOCKER_PIDFILE", pid_file.c_str(), 1);
+        setenv("FAKE_UNLOCK_TRIGGER", unlock_file.c_str(), 1);
         const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
         CHECK(daemon > 0);
         CHECK(wait_for_socket(dir / "latch" / "control.sock"));
         std::string reply;
         CHECK(latch::ask_daemon("lock", reply));
         CHECK(reply == "OK\n");
-        kill(daemon, SIGKILL);
+        const int first_locker = read_count(pid_file);
+        CHECK(first_locker > 0);
+        // Simulate KillMode=process: stop the daemon process alone so the
+        // locker survives.
+        kill(daemon, SIGTERM);
         int status = 0;
         waitpid(daemon, &status, 0);
+        if (first_locker > 0) {
+            CHECK(kill(first_locker, 0) == 0);
+        }
         const pid_t restarted = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
         CHECK(restarted > 0);
         bool answered = false;
@@ -443,9 +456,124 @@ int main(int, char**)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         CHECK(answered);
-        CHECK(status_reply != "OK unlocked\n");
+        CHECK(status_reply.rfind("OK locked", 0) == 0);
+        CHECK(read_count(count_file) == 1);
+        // A clean unlock of the adopted locker must unlock the daemon without
+        // starting a replacement locker.
+        {
+            std::ofstream(unlock_file) << "go\n";
+        }
+        bool unlocked = false;
+        for (int i = 0; i < 60; ++i) {
+            if (latch::ask_daemon("status", status_reply) && status_reply == "OK unlocked\n") {
+                unlocked = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(unlocked);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(read_count(count_file) == 1);
         stop_daemon(restarted);
+        if (first_locker > 0) {
+            kill(first_locker, SIGKILL);
+        }
+        // An adopted locker that is killed is a crash. The daemon must replace
+        // it and must never report the session unlocked.
+        {
+            std::error_code gone;
+            std::filesystem::remove(count_file, gone);
+            std::filesystem::remove(pid_file, gone);
+            std::filesystem::remove(unlock_file, gone);
+            const auto wait_status = [&status_reply] {
+                for (int i = 0; i < 50; ++i) {
+                    if (latch::ask_daemon("status", status_reply)) {
+                        return true;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                return false;
+            };
+            const pid_t before = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+            CHECK(before > 0);
+            CHECK(wait_status());
+            CHECK(latch::ask_daemon("lock", reply));
+            CHECK(reply == "OK\n");
+            const int adopted = read_count(pid_file);
+            CHECK(adopted > 0);
+            kill(before, SIGTERM);
+            waitpid(before, &status, 0);
+            const pid_t after = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+            CHECK(after > 0);
+            CHECK(wait_status());
+            CHECK(status_reply.rfind("OK locked", 0) == 0);
+            CHECK(read_count(count_file) == 1);
+            if (adopted > 0) {
+                CHECK(kill(adopted, SIGKILL) == 0);
+            }
+            bool said_unlocked = false;
+            for (int i = 0; i < 40; ++i) {
+                if (latch::ask_daemon("status", status_reply) && status_reply == "OK unlocked\n") {
+                    said_unlocked = true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            CHECK(!said_unlocked);
+            CHECK(read_count(count_file) == 2);
+            CHECK(status_reply.rfind("OK locked", 0) == 0);
+            stop_daemon(after);
+            std::filesystem::remove(dir / "latch" / "locker", gone);
+        }
+        // Now kill both daemon and locker: the next daemon must respawn.
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
         std::error_code ec;
+        std::filesystem::remove(count_file, ec);
+        std::filesystem::remove(pid_file, ec);
+        const pid_t d2 = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(d2 > 0);
+        answered = false;
+        for (int i = 0; i < 50; ++i) {
+            if (latch::ask_daemon("status", status_reply)) {
+                answered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(answered);
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        const int second_locker = read_count(pid_file);
+        CHECK(second_locker > 0);
+        kill(d2, SIGKILL);
+        waitpid(d2, &status, 0);
+        if (second_locker > 0) {
+            kill(second_locker, SIGKILL);
+        }
+        const pid_t d3 = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(d3 > 0);
+        answered = false;
+        for (int i = 0; i < 50; ++i) {
+            if (latch::ask_daemon("status", status_reply)) {
+                answered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(answered);
+        CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(3000)));
+        bool recovered = false;
+        for (int i = 0; i < 60; ++i) {
+            if (latch::ask_daemon("status", status_reply) && status_reply.rfind("OK locked", 0) == 0) {
+                recovered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(recovered);
+        stop_daemon(d3);
+        unsetenv("FAKE_LOCKER_COUNT");
+        unsetenv("FAKE_LOCKER_PIDFILE");
+        unsetenv("FAKE_UNLOCK_TRIGGER");
         std::filesystem::remove_all(dir, ec);
     }
     {

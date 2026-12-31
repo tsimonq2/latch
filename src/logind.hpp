@@ -24,6 +24,8 @@ public:
 
     // Empty when logind has no session for this process.
     QString session_path() const;
+    // True when logind reports LockedHint on the current session.
+    bool locked_hint() const;
 
 private:
     struct Impl;

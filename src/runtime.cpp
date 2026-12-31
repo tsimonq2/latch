@@ -195,19 +195,30 @@ public:
         std::ifstream in(path);
         pid_t pid = -1;
         unsigned long long start = 0;
-        long long locked_for = 0;
-        if (!(in >> pid >> start >> locked_for) || pid <= 0) {
+        long long locked_at = 0;
+        const bool have_record = static_cast<bool>(in >> pid >> start >> locked_at) && pid > 0;
+        if (have_record && same_process(pid, start)) {
+            adopted_ = true;
+            adopted_start_ = start;
+            locked_since_epoch_ = locked_at;
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            const auto age = locked_at > 0 && now > locked_at ? now - locked_at : 0;
+            daemon_.on_child_adopted(std::chrono::seconds(age));
+            watch_child(pid);
             return;
         }
-        if (!same_process(pid, start)) {
-            if (locked_for > 0) {
-                daemon_.on_lock_request();
-            }
-            return;
+        if (have_record || login_.locked_hint()) {
+            // The previous locker died before this daemon started, or logind
+            // still believes the session is locked. Recover it instead of
+            // reporting unlocked.
+            recovering_ = true;
+            daemon_.set_recovering(true);
+            locked_since_epoch_ = have_record ? locked_at : 0;
+            daemon_.on_lock_request();
+            start_recovery_watch();
         }
-        watch_child(pid);
-        daemon_.on_lock_request();
-        daemon_.on_child_ready();
     }
 
 public slots:
@@ -226,10 +237,24 @@ private:
         if (child_pid_ <= 0) {
             return false;
         }
+        if (adopted_) {
+            if (same_process(child_pid_, adopted_start_)) {
+                return true;
+            }
+            note_adopted_gone();
+            return child_pid_ > 0;
+        }
         int status = 0;
-        const pid_t got = waitpid(child_pid_, &status, WNOHANG);
+        pid_t got = 0;
+        do {
+            got = waitpid(child_pid_, &status, WNOHANG);
+        } while (got < 0 && errno == EINTR);
         if (got == child_pid_) {
             note_child_status(status);
+            return child_pid_ > 0;
+        }
+        if (got < 0 && errno == ECHILD) {
+            note_child_lost();
             return child_pid_ > 0;
         }
         return kill(child_pid_, 0) == 0;
@@ -354,9 +379,27 @@ private:
         note_child_status(SIGKILL);
     }
 
+    void note_adopted_gone()
+    {
+        // This daemon is not the adopted locker's parent, so waitpid returns
+        // ECHILD. A clean unlock removes the runtime record before exit; if
+        // the record is still there, the locker died and we must recover.
+        adopted_ = false;
+        adopted_start_ = 0;
+        std::error_code ec;
+        const bool unlocked = !std::filesystem::exists(runtime_dir() / "locker", ec) && !ec;
+        note_child_status(unlocked ? 0 : SIGKILL);
+    }
+
     void note_child_gone()
     {
         if (child_pid_ <= 0) {
+            return;
+        }
+        if (adopted_) {
+            if (!same_process(child_pid_, adopted_start_)) {
+                note_adopted_gone();
+            }
             return;
         }
         int status = 0;
@@ -389,6 +432,14 @@ private:
     void note_ready()
     {
         daemon_.on_child_ready();
+        if (locked_since_epoch_ <= 0) {
+            locked_since_epoch_ = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+        }
+        if (child_pid_ > 0) {
+            write_locker_record(child_pid_);
+        }
         recovering_ = false;
         daemon_.set_recovering(false);
         recovery_armed_ = false;
@@ -512,6 +563,7 @@ private:
             recovering_ = false;
             recovery_armed_ = false;
             recovery_delay_ms_ = 250;
+            locked_since_epoch_ = 0;
             clear_locker_record();
             daemon_.on_child_exited();
             return;
@@ -611,8 +663,13 @@ private:
             return false;
         }
         std::istringstream rest(line.substr(close + 2));
+        std::string state;
+        // A pidfd becomes readable while the process is still a zombie.
+        if (!(rest >> state) || state == "Z" || state == "X") {
+            return false;
+        }
         std::string field;
-        for (int i = 0; i < 19; ++i) {
+        for (int i = 0; i < 18; ++i) {
             if (!(rest >> field)) {
                 return false;
             }
@@ -646,10 +703,30 @@ private:
 
     void write_locker_record(pid_t pid)
     {
-        const auto path = runtime_dir() / "locker";
-        std::ofstream out(path, std::ios::trunc);
-        out << pid << ' ' << process_start(pid) << " 1\n";
-        std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        const auto dir = runtime_dir();
+        if (dir.empty()) {
+            return;
+        }
+        const auto path = dir / "locker";
+        std::string tmp = (dir / "locker.XXXXXX").string();
+        const int fd = mkstemp(tmp.data());
+        if (fd < 0) {
+            return;
+        }
+        (void)fchmod(fd, 0600);
+        const std::string body = std::to_string(pid) + " " + std::to_string(process_start(pid)) + " " +
+                                 std::to_string(locked_since_epoch_) + "\n";
+        const bool wrote = write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
+        const bool closed = close(fd) == 0;
+        std::error_code ec;
+        if (!wrote || !closed) {
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+        }
     }
 
     void clear_locker_record()
@@ -776,7 +853,6 @@ private:
         close(pipe_fd[1]);
         std::cerr << "latch: spawn locker\n";
         watch_child(pid);
-        write_locker_record(pid);
         ready_fd_.reset(pipe_fd[0]);
         ready_note_ = new QSocketNotifier(ready_fd_.get(), QSocketNotifier::Read, this);
         connect(ready_note_, &QSocketNotifier::activated, this, [this] {
@@ -826,6 +902,9 @@ private:
     bool recovering_ = false;
     bool recovery_armed_ = false;
     bool retiring_ = false;
+    bool adopted_ = false;
+    unsigned long long adopted_start_ = 0;
+    long long locked_since_epoch_ = 0;
     bool unlock_when_ready_ = false;
     int recovery_delay_ms_ = 250;
     static constexpr int kLockReadyTimeoutMs = 5000;

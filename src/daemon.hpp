@@ -35,6 +35,7 @@ public:
     void on_prepare_sleep(bool sleeping, bool child_alive);
     void on_prepare_shutdown(bool shutting_down, bool child_alive);
     void on_child_ready();
+    void on_child_adopted(std::chrono::seconds age);
     void on_child_exited();
     // Crash while the session is still locked. Returns true when a replacement
     // locker should be spawned. Never marks the session unlocked.

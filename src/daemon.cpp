@@ -157,6 +157,15 @@ void SessionDaemon::on_prepare_shutdown(bool shutting_down, bool child_alive)
     on_prepare(shutting_down, child_alive, config_.logind.inhibit_shutdown, false);
 }
 
+void SessionDaemon::on_child_adopted(std::chrono::seconds age)
+{
+    locked_ = true;
+    saw_ready_ = true;
+    awaiting_ready_ = false;
+    recovering_ = false;
+    locked_since_ = clock_() - (age.count() > 0 ? age : std::chrono::seconds(0));
+}
+
 void SessionDaemon::on_child_ready()
 {
     saw_ready_ = true;

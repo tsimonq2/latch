@@ -87,6 +87,27 @@ void SystemLogin1::release()
     }
 }
 
+bool SystemLogin1::locked_hint() const
+{
+    const QString path = session_path();
+    if (path.isEmpty()) {
+        return false;
+    }
+    auto bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        return false;
+    }
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.login1"), path, QStringLiteral("org.freedesktop.DBus.Properties"),
+        QStringLiteral("Get"));
+    call << QStringLiteral("org.freedesktop.login1.Session") << QStringLiteral("LockedHint");
+    const QDBusMessage reply = bus.call(call, QDBus::Block, 1000);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
+        return false;
+    }
+    return reply.arguments().at(0).value<QDBusVariant>().variant().toBool();
+}
+
 QString SystemLogin1::session_path() const
 {
     auto bus = QDBusConnection::systemBus();
