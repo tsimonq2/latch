@@ -169,6 +169,22 @@ int main(int argc, char** argv)
         waitpid(daemon, &status, 0);
     }
 
+    {
+        const auto locked = root / "readonly";
+        fs::create_directories(locked / "latch");
+        write_file(locked / "latch" / "config.yaml", "version: 1\nui:\n  prompt: \"Stay\"\n");
+        latch::LoadRequest locked_request;
+        locked_request.config_home = locked;
+        locked_request.config_dirs = {system};
+        auto locked_model = latch::SettingsModel::open(locked_request);
+        CHECK(locked_model.has_value());
+        locked_model->restore_system();
+        fs::remove(locked / "latch" / "config.yaml");
+        fs::create_directory(locked / "latch" / "config.yaml");
+        fs::create_directory(locked / "latch" / "config.yaml" / "stuck");
+        CHECK(!locked_model->save(locked).has_value());
+    }
+
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

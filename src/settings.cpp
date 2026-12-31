@@ -20,6 +20,7 @@
 
 #include <fstream>
 #include <filesystem>
+#include <system_error>
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -268,6 +269,9 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
     const auto path = save_target(dir / "config.yaml");
     if (yaml->empty()) {
         std::filesystem::remove(path, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return std::unexpected(ec.message());
+        }
         return {};
     }
     const auto pattern = (dir / "config.yaml.XXXXXX").string();
