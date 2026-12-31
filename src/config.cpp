@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include "auth.hpp"
 #include "contrast.hpp"
 
 #include <yaml-cpp/yaml.h>
@@ -305,6 +306,9 @@ std::expected<void, std::string> apply_document(Config& config,
         if (auto step = take_string(auth, "pam_service", "auth.pam_service", config.auth.pam_service, origin, who);
             !step) {
             return step;
+        }
+        if (has_key(auth, "pam_service") && !valid_pam_service_name(config.auth.pam_service)) {
+            return std::unexpected("auth.pam_service is not a valid PAM service name");
         }
         if (auto step = take_bool(auth, "reject_empty", "auth.reject_empty", config.auth.reject_empty, origin, who);
             !step) {

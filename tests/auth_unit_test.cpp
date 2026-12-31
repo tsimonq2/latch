@@ -4,6 +4,7 @@
 #include <security/pam_appl.h>
 
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -94,6 +95,12 @@ int main()
     const auto bad_service = latch::authenticate_with(calls(), "../latch", "secret", true);
     CHECK(!bad_service.ok);
     CHECK(bad_service.message == "invalid pam service");
+    CHECK(!latch::valid_pam_service_name(""));
+    CHECK(!latch::valid_pam_service_name("../nope"));
+    CHECK(latch::valid_pam_service_name("latch"));
+    CHECK(!latch::pam_service_present("latch-service-that-does-not-exist"));
+    CHECK(latch::pam_service_present("latch") ==
+          (std::filesystem::exists("/etc/pam.d/latch") || std::filesystem::exists("/usr/lib/pam.d/latch")));
 
     script.lookup_ok = false;
     const auto no_user = latch::authenticate_with(calls(), "latch", "secret", true);

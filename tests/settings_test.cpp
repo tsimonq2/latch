@@ -83,6 +83,9 @@ int main(int argc, char** argv)
         std::ifstream in(home / "latch" / "config.yaml");
         return std::string((std::istreambuf_iterator<char>(in)), {});
     }());
+    explicit_model->desired().auth.pam_service = "../nope";
+    CHECK(!explicit_model->save({}).has_value());
+    explicit_model->desired().auth.pam_service = "latch";
     explicit_model->restore_system();
     CHECK(explicit_model->save({}).has_value());
     CHECK(xdg_before == [&] {

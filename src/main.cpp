@@ -72,7 +72,15 @@ int main(int argc, char** argv)
         return 0;
     }
     if (!invocation.pam_service.empty()) {
+        if (!latch::valid_pam_service_name(invocation.pam_service)) {
+            std::cerr << "latch: pam service is not a valid name\n";
+            return 4;
+        }
         loaded->config.auth.pam_service = invocation.pam_service;
+    }
+    if (!latch::valid_pam_service_name(loaded->config.auth.pam_service)) {
+        std::cerr << "latch: pam service is not a valid name\n";
+        return 4;
     }
 
     if (invocation.command == latch::Invocation::Command::Status ||
@@ -137,6 +145,21 @@ int main(int argc, char** argv)
         }
         std::cerr << "latch: " << reply << "\n";
         return 1;
+    }
+
+    if (!latch::pam_service_present(loaded->config.auth.pam_service)) {
+        if (invocation.ready_fd >= 0) {
+            std::cerr << "latch: PAM service " << loaded->config.auth.pam_service
+                      << " is missing; locking with the default latch service\n";
+            loaded->config.auth.pam_service = "latch";
+            if (!latch::pam_service_present("latch")) {
+                std::cerr << "latch: default PAM service latch is missing\n";
+                return 4;
+            }
+        } else {
+            std::cerr << "latch: PAM service " << loaded->config.auth.pam_service << " is missing\n";
+            return 4;
+        }
     }
 
     qputenv("QT_QPA_PLATFORM", "offscreen");

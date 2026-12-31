@@ -138,6 +138,13 @@ void test_errors(const fs::path& root)
     const auto bad_version = latch::load_config(only);
     CHECK(!bad_version.has_value());
 
+    write_file(file, "version: 1\nauth:\n  pam_service: \"../nope\"\n");
+    const auto bad_pam = latch::load_config(only);
+    CHECK(!bad_pam.has_value());
+    write_file(file, "version: 1\nauth:\n  pam_service: \"\"\n");
+    const auto empty_pam = latch::load_config(only);
+    CHECK(!empty_pam.has_value());
+
     write_file(file, "version: 1\nui:\n  nope: 1\n");
     const auto unknown = latch::load_config(only);
     CHECK(!unknown.has_value());

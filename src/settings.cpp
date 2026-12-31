@@ -1,5 +1,6 @@
 #include "settings.hpp"
 
+#include "auth.hpp"
 #include "contrast.hpp"
 #include "control.hpp"
 #include "lock_view.hpp"
@@ -189,6 +190,9 @@ void SettingsModel::restore_system()
 
 std::expected<void, std::string> SettingsModel::save(const std::filesystem::path& config_home) const
 {
+    if (!valid_pam_service_name(desired_.auth.pam_service)) {
+        return std::unexpected("auth.pam_service is not a valid PAM service name");
+    }
     const auto yaml = sparse_overrides(desired_, baseline_);
     if (!yaml) {
         return std::unexpected(yaml.error());
