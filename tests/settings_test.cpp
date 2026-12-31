@@ -58,7 +58,7 @@ int main(int argc, char** argv)
     CHECK(std::abs(pixel.red() - 0x1a) <= 2);
 
     const auto explicit_file = root / "explicit.yaml";
-    write_file(explicit_file, "version: 1\nui:\n  prompt: \"Explicit\"\n");
+    write_file(explicit_file, "version: 1\nui:\n  prompt: \"Explicit\"\n  fail_text: \"Keep fail\"\n");
     write_file(home / "latch" / "config.yaml", "version: 1\nui:\n  fail_text: \"Keep me\"\n");
     const auto xdg_before = [&] {
         std::ifstream in(home / "latch" / "config.yaml");
@@ -69,6 +69,7 @@ int main(int argc, char** argv)
     auto explicit_model = latch::SettingsModel::open(only);
     CHECK(explicit_model.has_value());
     CHECK(explicit_model->desired().ui.prompt == "Explicit");
+    CHECK(explicit_model->desired().ui.fail_text == "Keep fail");
     CHECK(explicit_model->save({}).has_value());
     CHECK(xdg_before == [&] {
         std::ifstream in(home / "latch" / "config.yaml");
@@ -79,6 +80,11 @@ int main(int argc, char** argv)
     std::ifstream explicit_in(explicit_file);
     std::string explicit_text((std::istreambuf_iterator<char>(explicit_in)), {});
     CHECK(explicit_text.find("Changed") != std::string::npos);
+    CHECK(explicit_text.find("Keep fail") != std::string::npos);
+    auto reloaded = latch::SettingsModel::open(only);
+    CHECK(reloaded.has_value());
+    CHECK(reloaded->desired().ui.prompt == "Changed");
+    CHECK(reloaded->desired().ui.fail_text == "Keep fail");
     CHECK(xdg_before == [&] {
         std::ifstream in(home / "latch" / "config.yaml");
         return std::string((std::istreambuf_iterator<char>(in)), {});
@@ -88,6 +94,10 @@ int main(int argc, char** argv)
     explicit_model->desired().auth.pam_service = "latch";
     explicit_model->restore_system();
     CHECK(explicit_model->save({}).has_value());
+    auto restored = latch::SettingsModel::open(only);
+    CHECK(restored.has_value());
+    CHECK(restored->desired().ui.prompt == "Password");
+    CHECK(restored->desired().ui.fail_text == "Try again");
     CHECK(xdg_before == [&] {
         std::ifstream in(home / "latch" / "config.yaml");
         return std::string((std::istreambuf_iterator<char>(in)), {});
