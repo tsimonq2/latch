@@ -382,6 +382,48 @@ void run_two_display_case()
     std::filesystem::remove_all(dir, ec);
 }
 
+// A lock request times out, and its caller locks directly while the daemon still
+// tries to recover. An unlock there ends the recovery. A crash there does not.
+void run_direct_during_recovery_case(bool crash)
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "hang", 1);
+    const auto count_file = dir / "spawns";
+    setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+    const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(daemon > 0);
+    CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+    std::string reply;
+    CHECK(latch::ask_daemon("lock", reply));
+    CHECK(reply == "ERR lock timed out\n");
+    CHECK(wait_for_count(count_file, 2, std::chrono::milliseconds(1000)));
+    const pid_t direct = start_sleeper();
+    CHECK(latch::write_locker_record(direct, latch::epoch_seconds()));
+    CHECK(wait_for_status("OK locked", std::chrono::milliseconds(1000)));
+    const int spawns = read_count(count_file);
+    if (crash) {
+        signal_child(direct, SIGKILL);
+        reap_child(direct);
+        CHECK(wait_for_count(count_file, spawns + 1, std::chrono::milliseconds(1000)));
+        CHECK(wait_for_status("OK recovering", std::chrono::milliseconds(200)));
+    } else {
+        latch::clear_locker_record(direct);
+        CHECK(wait_for_status("OK unlocked", std::chrono::milliseconds(1000)));
+        signal_child(direct, SIGKILL);
+        reap_child(direct);
+        // Longer than the readiness timeout of an attempt that was left over.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+        CHECK(wait_for_status("OK unlocked", std::chrono::milliseconds(200)));
+        CHECK(read_count(count_file) == spawns);
+    }
+    stop_daemon(daemon);
+    unsetenv("FAKE_LOCKER_COUNT");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -394,6 +436,8 @@ int main(int argc, char** argv)
     if (argc > 1 && std::string(argv[1]) == "handover") {
         run_release_case();
         run_two_display_case();
+        run_direct_during_recovery_case(false);
+        run_direct_during_recovery_case(true);
         return latch_failures == 0 ? 0 : 1;
     }
     run_case("ready", "OK\n", true);

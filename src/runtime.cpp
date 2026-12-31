@@ -34,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace latch {
@@ -129,7 +130,7 @@ public:
         recovery_retry_timer_.setSingleShot(true);
         recovery_retry_timer_.setTimerType(Qt::PreciseTimer);
         connect(&recovery_retry_timer_, &QTimer::timeout, this, [this] { retry_recovery(); });
-        connect(&record_watch_, &QFileSystemWatcher::directoryChanged, this, [this] { note_coverage_gone(); });
+        connect(&record_watch_, &QFileSystemWatcher::directoryChanged, this, [this] { note_record_change(); });
     }
 
     bool listen()
@@ -230,7 +231,7 @@ public slots:
     void prepare_shutdown(bool shutting_down) { prepare(shutting_down, false); }
     void session_lock()
     {
-        note_coverage_gone();
+        note_record_change();
         unlock_when_ready_ = false;
         daemon_.on_lock_request();
     }
@@ -289,7 +290,7 @@ private:
 
     void prepare(bool starting, bool sleep)
     {
-        note_coverage_gone();
+        note_record_change();
         const bool alive = child_alive();
         if (starting) {
             unlock_when_ready_ = false;
@@ -341,7 +342,7 @@ private:
             handle_lock(client);
             return;
         }
-        note_coverage_gone();
+        note_record_change();
         const auto reply = daemon_.on_line(line);
         send_reply(client, reply);
         close(client);
@@ -351,7 +352,7 @@ private:
     {
         // Checking the child can reap a crash and start a replacement, so look
         // at the coverage only afterwards.
-        note_coverage_gone();
+        note_record_change();
         const bool alive = child_alive();
         if (alive && daemon_.covered()) {
             send_reply(client, "OK\n");
@@ -504,6 +505,7 @@ private:
 
     void retry_recovery()
     {
+        note_record_change();
         if (!recovering_ || child_pid_ > 0 || !daemon_.locked()) {
             return;
         }
@@ -578,6 +580,35 @@ private:
         });
     }
 
+    void note_record_change()
+    {
+        note_coverage_gone();
+        note_other_locker();
+    }
+
+    // The fallback of a lock request that timed out is a direct lock. While
+    // that one covers the screen, watch it instead of trying again, so that its
+    // unlock is not followed by another lock.
+    void note_other_locker()
+    {
+        if (!recovering_ || daemon_.covered()) {
+            return;
+        }
+        const auto record = read_locker_record();
+        if (!record || record->pid == child_pid_ || record->display != locker_display() || !record_is_live(*record)) {
+            return;
+        }
+        if (child_pid_ > 0) {
+            // The compositor grants one lock, so this child does not have it.
+            superseded_ = true;
+            kill(child_pid_, SIGTERM);
+            return;
+        }
+        if (adopt_recorded()) {
+            finish_lock_clients("OK\n");
+        }
+    }
+
     // A locker removes its record once the compositor has released the lock. It
     // can stay alive long after that, until a PAM check returns, so the end of
     // the process is too late to end the coverage. Let it finish on its own: a
@@ -628,6 +659,7 @@ private:
         (void)take_ready_byte();
         retire_ready();
         record_seen_ = false;
+        const bool superseded = std::exchange(superseded_, false);
         const bool was_covered = daemon_.covered();
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         const pid_t child = child_pid_;
@@ -647,7 +679,7 @@ private:
             return;
         }
         const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        if (code == 1 && !was_covered && adopt_recorded()) {
+        if ((code == 1 || superseded) && !was_covered && adopt_recorded()) {
             // Another latch already covers the screen, for example a direct
             // lock. Watch that one instead of competing with it.
             finish_lock_clients("OK\n");
@@ -893,6 +925,7 @@ private:
     bool recovery_armed_ = false;
     bool adopted_ = false;
     bool record_seen_ = false;
+    bool superseded_ = false;
     unsigned long long adopted_start_ = 0;
     long long locked_since_epoch_ = 0;
     bool unlock_when_ready_ = false;
