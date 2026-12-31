@@ -19,5 +19,7 @@ AuthResult authenticate_user(const std::string& service, std::string_view passwo
 
 bool valid_pam_service_name(std::string_view service);
 bool pam_service_present(std::string_view service);
+bool pam_service_present_at(std::string_view service, std::string_view wrapper_dir, std::string_view pam_d,
+                            std::string_view pam_lib, std::string_view pam_conf);
 
 } // namespace latch

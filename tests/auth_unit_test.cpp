@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -102,8 +103,34 @@ int main()
     const std::string too_long(256, 'a');
     CHECK(latch::valid_pam_service_name(too_long));
     CHECK(!latch::pam_service_present(too_long));
-    CHECK(latch::pam_service_present("latch") ==
-          (std::filesystem::exists("/etc/pam.d/latch") || std::filesystem::exists("/usr/lib/pam.d/latch")));
+    const auto root = std::filesystem::temp_directory_path() / "latch-auth-unit-pam";
+    std::filesystem::remove_all(root);
+    const auto wrapper = root / "wrapper";
+    const auto pam_d = root / "pam.d";
+    const auto pam_lib = root / "lib-pam.d";
+    const auto pam_conf = root / "pam.conf";
+    std::filesystem::create_directories(wrapper);
+    std::filesystem::create_directories(pam_d);
+    std::filesystem::create_directories(pam_lib);
+    {
+        std::ofstream(wrapper / "wrap-svc") << "auth required pam_permit.so\n";
+        std::ofstream(pam_d / "etc-svc") << "auth required pam_permit.so\n";
+        std::ofstream(pam_lib / "lib-svc") << "auth required pam_permit.so\n";
+        std::ofstream conf(pam_conf);
+        conf << "# comment\nconf-svc auth required pam_permit.so\n";
+    }
+    CHECK(latch::pam_service_present_at("wrap-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
+                                        pam_conf.string()));
+    CHECK(latch::pam_service_present_at("etc-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
+                                        pam_conf.string()));
+    CHECK(latch::pam_service_present_at("lib-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
+                                        pam_conf.string()));
+    CHECK(latch::pam_service_present_at("conf-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
+                                        pam_conf.string()));
+    CHECK(!latch::pam_service_present_at("missing-svc", wrapper.string(), pam_d.string(), pam_lib.string(),
+                                         pam_conf.string()));
+    CHECK(!latch::pam_service_present_at("wrap-svc", "", pam_d.string(), pam_lib.string(), pam_conf.string()));
+    std::filesystem::remove_all(root);
 
     script.lookup_ok = false;
     const auto no_user = latch::authenticate_with(calls(), "latch", "secret", true);

@@ -214,7 +214,8 @@ bool valid_pam_service_name(std::string_view service)
     return true;
 }
 
-bool pam_service_present(std::string_view service)
+bool pam_service_present_at(std::string_view service, std::string_view wrapper_dir, std::string_view pam_d,
+                            std::string_view pam_lib, std::string_view pam_conf)
 {
     if (!valid_pam_service_name(service)) {
         return false;
@@ -224,16 +225,21 @@ bool pam_service_present(std::string_view service)
         std::error_code ec;
         return std::filesystem::exists(path, ec) && !ec;
     };
-    if (const char* wrapper = std::getenv("PAM_WRAPPER_SERVICE_DIR"); wrapper != nullptr && wrapper[0] != '\0') {
-        if (present(std::filesystem::path(wrapper) / name)) {
-            return true;
-        }
-    }
-    if (present(std::filesystem::path("/etc/pam.d") / name) ||
-        present(std::filesystem::path("/usr/lib/pam.d") / name)) {
+    if (!wrapper_dir.empty() && present(std::filesystem::path(wrapper_dir) / name)) {
         return true;
     }
-    return pam_conf_has_service("/etc/pam.conf", service);
+    if ((!pam_d.empty() && present(std::filesystem::path(pam_d) / name)) ||
+        (!pam_lib.empty() && present(std::filesystem::path(pam_lib) / name))) {
+        return true;
+    }
+    return !pam_conf.empty() && pam_conf_has_service(pam_conf, service);
+}
+
+bool pam_service_present(std::string_view service)
+{
+    const char* wrapper = std::getenv("PAM_WRAPPER_SERVICE_DIR");
+    return pam_service_present_at(service, wrapper == nullptr ? "" : wrapper, "/etc/pam.d", "/usr/lib/pam.d",
+                                  "/etc/pam.conf");
 }
 
 } // namespace latch
