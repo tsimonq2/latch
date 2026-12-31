@@ -139,7 +139,8 @@ int main(int argc, char** argv)
             }
             return again->config;
         };
-        return latch::run_daemon(loaded->config, reload);
+        return latch::run_daemon(loaded->config, reload, {}, invocation.config.value_or(std::filesystem::path{}),
+                                 invocation.pam_service);
     }
 
     const bool forced = invocation.require_lock || invocation.config.has_value() || !invocation.pam_service.empty() ||

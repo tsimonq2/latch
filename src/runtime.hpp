@@ -14,6 +14,8 @@ struct Config;
 
 int run_daemon(const Config& config,
                std::function<std::expected<Config, std::string>()> reload = {},
-               std::filesystem::path lock_program = {});
+               std::filesystem::path lock_program = {},
+               std::filesystem::path config_file = {},
+               std::string pam_service = {});
 
 } // namespace latch

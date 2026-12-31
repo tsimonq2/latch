@@ -88,7 +88,8 @@ pid_t start_daemon(const std::filesystem::path& locker)
     char* argv[] = {arg0, nullptr};
     QCoreApplication app(argc, argv);
     latch::Config config;
-    const int rc = latch::run_daemon(config, {}, locker);
+    const char* pam = std::getenv("FAKE_PAM_SERVICE");
+    const int rc = latch::run_daemon(config, {}, locker, {}, pam == nullptr ? std::string{} : std::string(pam));
     _exit(rc);
 }
 
@@ -177,6 +178,29 @@ void run_recovery_case(const char* mode, int want_spawns, std::chrono::milliseco
 int main(int, char**)
 {
     run_case("ready", "OK\n", true);
+    {
+        const auto dir = make_runtime_dir();
+        CHECK(!dir.empty());
+        setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+        setenv("FAKE_LOCKER_MODE", "ready", 1);
+        const auto args = dir / "args";
+        setenv("FAKE_LOCKER_ARGS", args.c_str(), 1);
+        setenv("FAKE_PAM_SERVICE", "other", 1);
+        const pid_t daemon = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+        CHECK(daemon > 0);
+        CHECK(wait_for_socket(dir / "latch" / "control.sock"));
+        std::string reply;
+        CHECK(latch::ask_daemon("lock", reply));
+        CHECK(reply == "OK\n");
+        std::ifstream in(args);
+        std::string text((std::istreambuf_iterator<char>(in)), {});
+        CHECK(text.find("--pam-service other") != std::string::npos);
+        stop_daemon(daemon);
+        unsetenv("FAKE_PAM_SERVICE");
+        unsetenv("FAKE_LOCKER_ARGS");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     run_case("exit", "ERR lock failed\n", false);
     run_case("hang", "ERR lock timed out\n", false);
     {

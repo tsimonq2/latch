@@ -89,11 +89,14 @@ class DaemonLoop : public QObject {
     Q_OBJECT
 public:
     DaemonLoop(Config config, SystemLogin1& login, std::function<std::expected<Config, std::string>()> reload,
-               std::filesystem::path program, QObject* parent = nullptr)
+               std::filesystem::path program, std::filesystem::path config_file, std::string pam_service,
+               QObject* parent = nullptr)
         : QObject(parent)
         , login_(login)
         , daemon_(std::move(config), login_, [this] { spawn(); })
         , program_(std::move(program))
+        , config_file_(std::move(config_file))
+        , pam_service_(std::move(pam_service))
     {
         if (reload) {
             daemon_.set_reload(std::move(reload));
@@ -539,7 +542,20 @@ private:
             if (pipe_fd[0] != 3) {
                 close(pipe_fd[0]);
             }
-            execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", nullptr);
+            const char* config_arg = config_file_.empty() ? nullptr : config_file_.c_str();
+            const char* pam_arg = pam_service_.empty() ? nullptr : pam_service_.c_str();
+            if (config_arg != nullptr && pam_arg != nullptr) {
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--config",
+                      config_arg, "--pam-service", pam_arg, nullptr);
+            } else if (config_arg != nullptr) {
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--config",
+                      config_arg, nullptr);
+            } else if (pam_arg != nullptr) {
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--pam-service",
+                      pam_arg, nullptr);
+            } else {
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", nullptr);
+            }
             _exit(127);
         }
         close(pipe_fd[1]);
@@ -578,6 +594,8 @@ private:
     SystemLogin1& login_;
     SessionDaemon daemon_;
     std::filesystem::path program_;
+    std::filesystem::path config_file_;
+    std::string pam_service_;
     UniqueFd dirfd_;
     UniqueFd lock_fd_;
     UniqueFd listen_fd_;
@@ -600,11 +618,12 @@ private:
 } // namespace
 
 int run_daemon(const Config& config, std::function<std::expected<Config, std::string>()> reload,
-               std::filesystem::path lock_program)
+               std::filesystem::path lock_program, std::filesystem::path config_file, std::string pam_service)
 {
     std::signal(SIGCHLD, SIG_DFL);
     SystemLogin1 login;
-    DaemonLoop loop(config, login, std::move(reload), std::move(lock_program));
+    DaemonLoop loop(config, login, std::move(reload), std::move(lock_program), std::move(config_file),
+                    std::move(pam_service));
     if (!loop.listen()) {
         return loop.already() ? 0 : 4;
     }

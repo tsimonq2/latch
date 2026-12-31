@@ -5,6 +5,9 @@
 set -eu
 mode=${FAKE_LOCKER_MODE:-exit}
 ready_fd=3
+if [ -n "${FAKE_LOCKER_ARGS:-}" ]; then
+    printf '%s\n' "$*" >"$FAKE_LOCKER_ARGS"
+fi
 while [ "$#" -gt 0 ]; do
     case $1 in
         --ready-fd)
