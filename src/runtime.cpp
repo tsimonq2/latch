@@ -331,6 +331,7 @@ private:
         if (n == 1 && byte == '\n') {
             daemon_.on_child_ready();
             recovering_ = false;
+            daemon_.set_recovering(false);
             recovery_armed_ = false;
             recovery_delay_ms_ = 250;
             child_ready_timer_.stop();
@@ -427,6 +428,7 @@ private:
         }
         if (was_covered || recovering_) {
             recovering_ = true;
+            daemon_.set_recovering(true);
             if (daemon_.on_child_crashed()) {
                 recovery_armed_ = false;
                 daemon_.on_lock_request();
@@ -537,6 +539,7 @@ private:
             if (n == 1 && byte == '\n') {
                 daemon_.on_child_ready();
                 recovering_ = false;
+                daemon_.set_recovering(false);
                 recovery_armed_ = false;
                 recovery_delay_ms_ = 250;
                 ready_timer_.stop();

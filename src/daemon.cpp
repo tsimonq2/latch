@@ -89,10 +89,12 @@ void SessionDaemon::spawn_if_needed()
         return;
     }
     ++spawns_;
+    if (!locked_) {
+        locked_since_ = clock_();
+    }
     locked_ = true;
     saw_ready_ = false;
     awaiting_ready_ = true;
-    locked_since_ = clock_();
     if (spawn_) {
         spawn_();
     }
@@ -148,8 +150,8 @@ void SessionDaemon::on_child_ready()
 {
     saw_ready_ = true;
     awaiting_ready_ = false;
+    recovering_ = false;
     locked_ = true;
-    locked_since_ = clock_();
     login_.set_locked(true);
     if (release_pending_) {
         drop();
@@ -173,6 +175,11 @@ void SessionDaemon::on_child_exited()
 void SessionDaemon::on_spawn_failed()
 {
     awaiting_ready_ = false;
+}
+
+void SessionDaemon::set_recovering(bool recovering)
+{
+    recovering_ = recovering;
 }
 
 bool SessionDaemon::on_child_crashed()
@@ -251,7 +258,13 @@ std::string SessionDaemon::on_line(std::string_view line)
         return "WAIT\n";
     }
     if (line == "status") {
-        if (locked_) {
+        if (recovering_ && !saw_ready_) {
+            return "OK recovering\n";
+        }
+        if ((awaiting_ready_ || locked_) && !saw_ready_) {
+            return "OK starting\n";
+        }
+        if (saw_ready_) {
             const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(clock_() - locked_since_).count();
             return "OK locked " + std::to_string(seconds < 0 ? 0 : seconds) + "\n";
         }

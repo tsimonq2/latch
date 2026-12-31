@@ -41,6 +41,7 @@ public:
     // A replacement could not be started. Keep the session locked so recovery
     // can retry.
     void on_spawn_failed();
+    void set_recovering(bool recovering);
     void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();
@@ -74,6 +75,7 @@ private:
     int spawns_ = 0;
     bool saw_ready_ = false;
     bool awaiting_ready_ = false;
+    bool recovering_ = false;
     std::vector<std::chrono::steady_clock::time_point> crash_respawns_;
     bool respawn_capped_ = false;
 };

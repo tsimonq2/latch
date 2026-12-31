@@ -88,6 +88,7 @@ void test_control_lines()
     CHECK(latch::control_reply(daemon, "status\n") == "OK unlocked\n");
     CHECK(latch::control_reply(daemon, "lock") == "WAIT\n");
     CHECK(!daemon.covered());
+    CHECK(latch::control_reply(daemon, "status") == "OK starting\n");
     CHECK(daemon.spawns() == 1);
     CHECK(latch::control_reply(daemon, "lock\n") == "WAIT\n");
     CHECK(daemon.spawns() == 1);
@@ -116,6 +117,8 @@ void test_crash_respawns_and_stays_locked()
     CHECK(daemon.locked());
     CHECK(!daemon.covered());
     CHECK(login.hint);
+    daemon.set_recovering(true);
+    CHECK(latch::control_reply(daemon, "status") == "OK recovering\n");
     daemon.on_lock_request();
     CHECK(spawned == 2);
 
@@ -130,6 +133,22 @@ void test_crash_respawns_and_stays_locked()
     now += std::chrono::seconds(11);
     CHECK(daemon.on_child_crashed());
     CHECK(daemon.locked());
+}
+
+void test_lock_age_survives_replacement()
+{
+    FakeLogin1 login;
+    latch::Config config;
+    auto now = std::chrono::steady_clock::time_point{};
+    latch::SessionDaemon daemon(config, login, [] {}, [&] { return now; });
+    daemon.on_lock_request();
+    daemon.on_child_ready();
+    now += std::chrono::seconds(80);
+    CHECK(daemon.on_child_crashed());
+    daemon.set_recovering(true);
+    daemon.on_lock_request();
+    daemon.on_child_ready();
+    CHECK(latch::control_reply(daemon, "status") == "OK locked 80\n");
 }
 
 void test_child_exit_unlocks()
@@ -172,6 +191,7 @@ int main()
     test_unlock_signal_is_ignored();
     test_control_lines();
     test_crash_respawns_and_stays_locked();
+    test_lock_age_survives_replacement();
     test_child_exit_unlocks();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
