@@ -342,7 +342,7 @@ private:
 
     void start_recovery_watch()
     {
-        if (recovering_ && child_pid_ > 0 && !daemon_.covered()) {
+        if (child_pid_ > 0 && !daemon_.covered()) {
             child_ready_timer_.start();
         }
     }
@@ -392,13 +392,17 @@ private:
 
     void on_child_ready_timeout()
     {
-        if (!recovering_ || daemon_.covered() || child_pid_ <= 0) {
+        if (daemon_.covered() || child_pid_ <= 0) {
             return;
         }
         const pid_t dying = child_pid_;
+        daemon_.on_spawn_failed();
+        if (!pending_lock_clients_.empty()) {
+            finish_lock_clients("ERR lock timed out\n");
+        }
         kill(dying, SIGTERM);
         QTimer::singleShot(200, this, [this, dying] {
-            if (child_pid_ == dying && recovering_ && !daemon_.covered()) {
+            if (child_pid_ == dying && !daemon_.covered()) {
                 kill(dying, SIGKILL);
             }
         });

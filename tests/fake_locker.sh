@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fake locker for runtime_lock_test. Modes: ready, hang, exit, crash,
-# crash-fail, crash-exit0, hang-replace.
+# crash-fail, crash-exit0, hang-replace, hang-then-ready, hang-ignore-term,
+# ready-late.
 set -eu
 mode=${FAKE_LOCKER_MODE:-exit}
 ready_fd=3
@@ -80,6 +81,23 @@ case $mode in
         stay
         ;;
     hang)
+        stay
+        ;;
+    hang-then-ready)
+        count=$(bump_count)
+        if [ "$count" -eq 1 ]; then
+            stay
+        fi
+        printf '\n' >&"$ready_fd"
+        stay
+        ;;
+    hang-ignore-term)
+        trap '' TERM
+        stay
+        ;;
+    ready-late)
+        sleep 4
+        printf '\n' >&"$ready_fd"
         stay
         ;;
     *)
