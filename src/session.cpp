@@ -8,6 +8,7 @@
 
 #include "ext-session-lock-v1-client-protocol.h"
 
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <sys/eventfd.h>
@@ -20,6 +21,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -64,6 +66,8 @@ struct Client {
     xkb_context* xkb = nullptr;
     xkb_keymap* keymap = nullptr;
     struct xkb_state* key_state = nullptr;
+    xkb_compose_table* compose_table = nullptr;
+    xkb_compose_state* compose_state = nullptr;
     std::vector<Output> outputs;
     SecretBuffer password;
     bool failed = false;
@@ -109,6 +113,12 @@ struct Client {
                 munmap(output.buffer.data, output.buffer.bytes);
                 output.buffer.data = nullptr;
             }
+        }
+        if (compose_state != nullptr) {
+            xkb_compose_state_unref(compose_state);
+        }
+        if (compose_table != nullptr) {
+            xkb_compose_table_unref(compose_table);
         }
         if (key_state != nullptr) {
             xkb_state_unref(key_state);
@@ -770,6 +780,62 @@ void append_key_utf8(Client& client, uint32_t key)
     append_utf8_from_key(client, key);
 }
 
+const char* compose_locale()
+{
+    const char* locale = std::getenv("LC_ALL");
+    if (locale == nullptr || locale[0] == '\0') {
+        locale = std::getenv("LC_CTYPE");
+    }
+    if (locale == nullptr || locale[0] == '\0') {
+        locale = std::getenv("LANG");
+    }
+    if (locale == nullptr || locale[0] == '\0') {
+        locale = "C.UTF-8";
+    }
+    return locale;
+}
+
+void init_compose(Client& client)
+{
+    if (client.xkb == nullptr) {
+        return;
+    }
+    const char* locale = compose_locale();
+    client.compose_table = xkb_compose_table_new_from_locale(client.xkb, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (client.compose_table == nullptr && std::strcmp(locale, "C.UTF-8") != 0) {
+        client.compose_table =
+            xkb_compose_table_new_from_locale(client.xkb, "C.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (client.compose_table != nullptr) {
+        client.compose_state = xkb_compose_state_new(client.compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    }
+}
+
+void reset_compose(Client& client)
+{
+    if (client.compose_state != nullptr) {
+        xkb_compose_state_reset(client.compose_state);
+    }
+}
+
+bool append_composed_utf8(Client& client)
+{
+    const int needed = xkb_compose_state_get_utf8(client.compose_state, nullptr, 0);
+    if (needed <= 0) {
+        return false;
+    }
+    MappedUtf8 text;
+    if (!text.allocate(static_cast<std::size_t>(needed) + 1)) {
+        return false;
+    }
+    const int wrote = xkb_compose_state_get_utf8(client.compose_state, text.data(), text.bytes());
+    if (wrote <= 0 || wrote > needed) {
+        return false;
+    }
+    client.password.append_utf8(std::string_view(text.data(), static_cast<std::size_t>(wrote)));
+    return true;
+}
+
 void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t size)
 {
     auto* client = static_cast<Client*>(data);
@@ -799,6 +865,7 @@ void on_keymap(void* data, wl_keyboard*, uint32_t format, int32_t fd, uint32_t s
     }
     client->keymap = keymap;
     client->key_state = xkb_state_new(client->keymap);
+    reset_compose(*client);
 }
 
 void on_enter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*)
@@ -823,14 +890,34 @@ void on_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t
     }
     client->failed = false;
     if (sym == XKB_KEY_Escape || (sym == XKB_KEY_u && control_held(*client))) {
+        reset_compose(*client);
         client->password.wipe();
         repaint(*client);
         return;
     }
     if (sym == XKB_KEY_BackSpace) {
+        reset_compose(*client);
         client->password.pop_codepoint();
         repaint(*client);
         return;
+    }
+    if (client->compose_state != nullptr &&
+        xkb_compose_state_feed(client->compose_state, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
+        const xkb_compose_status status = xkb_compose_state_get_status(client->compose_state);
+        if (status == XKB_COMPOSE_COMPOSING) {
+            return;
+        }
+        if (status == XKB_COMPOSE_CANCELLED) {
+            reset_compose(*client);
+            repaint(*client);
+            return;
+        }
+        if (status == XKB_COMPOSE_COMPOSED) {
+            append_composed_utf8(*client);
+            reset_compose(*client);
+            repaint(*client);
+            return;
+        }
     }
     append_key_utf8(*client, key + 8);
     repaint(*client);
@@ -992,6 +1079,7 @@ int run_session(const SessionRequest& request)
 {
     Client client(request);
     client.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    init_compose(client);
     client.display = wl_display_connect(nullptr);
     if (client.display == nullptr) {
         return 5;

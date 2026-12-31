@@ -573,6 +573,75 @@ void test_long_key_utf8()
     std::filesystem::remove_all(runtime);
 }
 
+std::string named_keymap(const char* layout, const char* variant)
+{
+    xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    xkb_rule_names names{};
+    names.layout = layout;
+    names.variant = variant;
+    xkb_keymap* map = xkb_keymap_new_from_names(context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    std::string text;
+    if (map != nullptr) {
+        char* raw = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+        if (raw != nullptr) {
+            text = raw;
+            free(raw);
+        }
+        xkb_keymap_unref(map);
+    }
+    xkb_context_unref(context);
+    return text;
+}
+
+void run_typed_password(Mock& mock, const std::filesystem::path& runtime, const std::string& expect)
+{
+    mock.start(runtime);
+    latch::SessionRequest request;
+    request.authenticate = [expect](std::string_view password) {
+        return latch::AuthReply{password == expect, {}};
+    };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    CHECK(latch::run_session(request) == 0);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+}
+
+void test_dead_key_compose()
+{
+    setenv("LC_ALL", "en_US.UTF-8", 1);
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.keymap = named_keymap("us", "intl");
+    CHECK(!mock.keymap.empty());
+    mock.keys = {40, 18, 28};
+    run_typed_password(mock, runtime, "\xc3\xa9");
+    std::filesystem::remove_all(runtime);
+}
+
+void test_cancelled_compose_adds_nothing()
+{
+    setenv("LC_ALL", "en_US.UTF-8", 1);
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.keymap = named_keymap("us", "intl");
+    // dead acute, then x (cancels and adds nothing), then e, then Enter.
+    mock.keys = {40, 45, 18, 28};
+    run_typed_password(mock, runtime, "e");
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -599,6 +668,8 @@ int main()
     test_failed_ready_write_still_unlocks();
     test_failed_auth_notify_still_unlocks();
     test_long_key_utf8();
+    test_dead_key_compose();
+    test_cancelled_compose_adds_nothing();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";
