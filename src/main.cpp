@@ -190,6 +190,7 @@ int main(int argc, char** argv)
     latch::SessionRequest request;
     request.require_lock = invocation.require_lock;
     request.ready_fd = invocation.ready_fd;
+    request.unlock_fd = invocation.unlock_fd;
     request.authenticate = [config](std::string_view password) {
         const auto result = latch::authenticate_user(config.auth.pam_service, password, config.auth.reject_empty);
         if (!result.ok && config.auth.fail_delay_ms > 0) {

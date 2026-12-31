@@ -28,6 +28,7 @@ public:
     using Spawn = std::function<void()>;
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
     using Reload = std::function<std::expected<Config, std::string>()>;
+    using UnlockChild = std::function<void()>;
 
     SessionDaemon(Config config, Login1& login, Spawn spawn, Clock clock = {});
 
@@ -45,6 +46,7 @@ public:
     void on_ready_timeout();
     void on_lock_request();
     void on_unlock_signal();
+    void set_unlock_child(UnlockChild unlock_child);
     void set_reload(Reload reload);
     std::string on_line(std::string_view line);
 
@@ -68,6 +70,7 @@ private:
     Spawn spawn_;
     Clock clock_;
     Reload reload_;
+    UnlockChild unlock_child_;
     bool holding_ = false;
     std::string held_what_;
     bool release_pending_ = false;

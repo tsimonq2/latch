@@ -1252,14 +1252,20 @@ int run_session(const SessionRequest& request)
             break;
         }
         wl_display_flush(client.display);
-        pollfd fds[2] = {};
+        pollfd fds[3] = {};
         fds[0].fd = wl_display_get_fd(client.display);
         fds[0].events = POLLIN;
         nfds_t count = 1;
         if (client.checking && client.auth_fd >= 0) {
-            fds[1].fd = client.auth_fd;
-            fds[1].events = POLLIN;
-            count = 2;
+            fds[count].fd = client.auth_fd;
+            fds[count].events = POLLIN;
+            ++count;
+        }
+        const nfds_t unlock_slot = count;
+        if (client.request.unlock_fd >= 0) {
+            fds[count].fd = client.request.unlock_fd;
+            fds[count].events = POLLIN;
+            ++count;
         }
         const int waited = poll(fds, count, client.notice_unlock ? 50 : 1000);
         if (waited > 0 && (fds[0].revents & POLLIN) != 0) {
@@ -1276,9 +1282,16 @@ int run_session(const SessionRequest& request)
             }
             client.running = false;
         }
+        if (client.running && client.request.unlock_fd >= 0 && waited > 0 &&
+            (fds[unlock_slot].revents & (POLLIN | POLLHUP)) != 0) {
+            char byte = 0;
+            if (read(client.request.unlock_fd, &byte, 1) == 1) {
+                unlock_now(client);
+            }
+        }
         if (client.running && client.checking &&
             (client.auth_done.load(std::memory_order_acquire) ||
-             (count == 2 && waited > 0 && (fds[1].revents & POLLIN) != 0))) {
+             (waited > 0 && client.auth_fd >= 0 && (fds[1].revents & POLLIN) != 0 && fds[1].fd == client.auth_fd))) {
             finish_auth(client);
         } else         if (client.running && waited == 0) {
             repaint(client);

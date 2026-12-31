@@ -232,12 +232,18 @@ void SessionDaemon::on_lock_request()
 
 void SessionDaemon::on_unlock_signal()
 {
-    if (config_.logind.honor_unlock_signal) {
-        locked_ = false;
-        saw_ready_ = false;
-        awaiting_ready_ = false;
-        login_.set_locked(false);
+    if (!config_.logind.honor_unlock_signal) {
+        return;
     }
+    recovering_ = false;
+    if (unlock_child_) {
+        unlock_child_();
+    }
+}
+
+void SessionDaemon::set_unlock_child(UnlockChild unlock_child)
+{
+    unlock_child_ = std::move(unlock_child);
 }
 
 void SessionDaemon::set_reload(Reload reload)

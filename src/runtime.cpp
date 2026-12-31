@@ -99,6 +99,7 @@ public:
         , pam_service_(std::move(pam_service))
         , current_config_(daemon_.config())
     {
+        daemon_.set_unlock_child([this] { signal_child_unlock(); });
         if (reload) {
             daemon_.set_reload([this, reload = std::move(reload)]() -> std::expected<Config, std::string> {
                 auto next = reload();
@@ -567,6 +568,17 @@ private:
         return static_cast<bool>(write_config_snapshot(current_config_, snapshot_));
     }
 
+    void signal_child_unlock()
+    {
+        if (!unlock_write_fd_) {
+            return;
+        }
+        const char byte = 'u';
+        if (write(unlock_write_fd_.get(), &byte, 1) < 0) {
+            std::cerr << "latch: failed to ask the locker to unlock\n";
+        }
+    }
+
     void stop_poll_timer()
     {
         if (poll_timer_ != nullptr) {
@@ -604,7 +616,14 @@ private:
             }
         }
         int pipe_fd[2] = {-1, -1};
+        int unlock_pipe[2] = {-1, -1};
         if (pipe2(pipe_fd, O_CLOEXEC | O_NONBLOCK) != 0) {
+            fail_spawn();
+            return;
+        }
+        if (pipe2(unlock_pipe, O_CLOEXEC) != 0) {
+            close(pipe_fd[0]);
+            close(pipe_fd[1]);
             fail_spawn();
             return;
         }
@@ -612,6 +631,8 @@ private:
         if (pid < 0) {
             close(pipe_fd[0]);
             close(pipe_fd[1]);
+            close(unlock_pipe[0]);
+            close(unlock_pipe[1]);
             fail_spawn();
             return;
         }
@@ -631,22 +652,30 @@ private:
             if (pipe_fd[0] != 3) {
                 close(pipe_fd[0]);
             }
+            if (dup2(unlock_pipe[0], 4) < 0 || fcntl(4, F_SETFD, 0) != 0) {
+                _exit(127);
+            }
+            close(unlock_pipe[0]);
+            close(unlock_pipe[1]);
             const char* config_arg = snapshot_.empty() ? nullptr : snapshot_.c_str();
             const char* pam_arg = pam_service_.empty() ? nullptr : pam_service_.c_str();
             if (config_arg != nullptr && pam_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--config",
-                      config_arg, "--pam-service", pam_arg, nullptr);
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
+                      "--require-lock", "--config", config_arg, "--pam-service", pam_arg, nullptr);
             } else if (config_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--config",
-                      config_arg, nullptr);
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
+                      "--require-lock", "--config", config_arg, nullptr);
             } else if (pam_arg != nullptr) {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", "--pam-service",
-                      pam_arg, nullptr);
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
+                      "--require-lock", "--pam-service", pam_arg, nullptr);
             } else {
-                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--require-lock", nullptr);
+                execl(program.c_str(), program.c_str(), "lock", "--ready-fd", "3", "--unlock-fd", "4",
+                      "--require-lock", nullptr);
             }
             _exit(127);
         }
+        close(unlock_pipe[0]);
+        unlock_write_fd_.reset(unlock_pipe[1]);
         close(pipe_fd[1]);
         std::cerr << "latch: spawn locker\n";
         watch_child(pid);
@@ -695,6 +724,7 @@ private:
     QSocketNotifier* notifier_ = nullptr;
     QSocketNotifier* ready_note_ = nullptr;
     UniqueFd ready_fd_;
+    UniqueFd unlock_write_fd_;
     QTimer ready_timer_;
     QTimer lock_wait_timer_;
     QTimer child_ready_timer_;

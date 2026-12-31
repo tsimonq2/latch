@@ -1049,6 +1049,43 @@ void test_unlock_protocol(int unlock_error, bool disconnect, int expect_code, bo
     std::filesystem::remove_all(runtime);
 }
 
+void test_unlock_fd_unlocks_without_password()
+{
+    const auto runtime = make_runtime();
+    Mock mock;
+    mock.lock_immediately = true;
+    mock.type_password = false;
+    mock.start(runtime);
+    int unlock_pipe[2] = {-1, -1};
+    CHECK(pipe(unlock_pipe) == 0);
+    latch::SessionRequest request;
+    request.unlock_fd = unlock_pipe[0];
+    request.authenticate = [](std::string_view) { return latch::AuthReply{false, {}}; };
+    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        for (int y = 0; y < paint.height; ++y) {
+            auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < paint.width; ++x) {
+                row[x * 4 + 0] = 0x1e;
+                row[x * 4 + 1] = 0x1c;
+                row[x * 4 + 2] = 0x1a;
+                row[x * 4 + 3] = 0xff;
+            }
+        }
+    };
+    std::thread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const char byte = 'u';
+        CHECK(write(unlock_pipe[1], &byte, 1) == 1);
+    });
+    CHECK(latch::run_session(request) == 0);
+    writer.join();
+    close(unlock_pipe[0]);
+    close(unlock_pipe[1]);
+    CHECK(mock.unlocked.load());
+    mock.stop();
+    std::filesystem::remove_all(runtime);
+}
+
 void test_rejected_lock()
 {
     const auto runtime = make_runtime();
@@ -1089,6 +1126,7 @@ int main()
     test_unlock_protocol(1, false, 0, true);
     test_unlock_protocol(2, false, 2, false);
     test_unlock_protocol(0, true, 2, false);
+    test_unlock_fd_unlocks_without_password();
     test_rejected_lock();
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

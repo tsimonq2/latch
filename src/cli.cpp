@@ -77,6 +77,18 @@ Invocation parse_invocation(int argc, char** argv)
                 return parsed;
             }
             parsed.ready_fd = static_cast<int>(number);
+        } else if (arg == "--unlock-fd") {
+            const char* value = need_value("--unlock-fd");
+            if (value == nullptr) {
+                return parsed;
+            }
+            char* end = nullptr;
+            const long number = std::strtol(value, &end, 10);
+            if (end == value || *end != '\0' || number < 3 || number > 1024) {
+                parsed.error = "unlock fd must be an integer >= 3";
+                return parsed;
+            }
+            parsed.unlock_fd = static_cast<int>(number);
         } else if (arg == "--pam-service") {
             const char* value = need_value("--pam-service");
             if (value == nullptr) {

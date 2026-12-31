@@ -85,8 +85,14 @@ void test_unlock_signal_is_ignored()
     CHECK(daemon.locked());
     config.logind.honor_unlock_signal = true;
     latch::SessionDaemon open(config, login, [] {});
+    bool asked = false;
+    open.set_unlock_child([&] { asked = true; });
     open.on_lock_request();
+    open.on_child_ready();
     open.on_unlock_signal();
+    CHECK(asked);
+    CHECK(open.locked());
+    open.on_child_exited();
     CHECK(!open.locked());
 }
 
