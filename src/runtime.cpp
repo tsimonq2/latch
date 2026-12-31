@@ -631,6 +631,7 @@ private:
         }
         const bool was_covered = daemon_.covered();
         const bool unlocked = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        const pid_t child = child_pid_;
         child_pid_ = -1;
         pidfd_.reset();
         stop_poll_timer();
@@ -643,7 +644,7 @@ private:
             recovery_armed_ = false;
             recovery_delay_ms_ = 250;
             locked_since_epoch_ = 0;
-            clear_locker_record();
+            clear_locker_record(child);
             daemon_.on_child_exited();
             return;
         }

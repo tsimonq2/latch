@@ -115,8 +115,14 @@ inline void write_locker_record(pid_t pid, long long locked_at)
     }
 }
 
-inline void clear_locker_record()
+// Removes the record only when it names this process. Another locker under the
+// same runtime directory must not erase a record it does not own.
+inline void clear_locker_record(pid_t owner = getpid())
 {
+    const auto record = read_locker_record();
+    if (!record || record->pid != owner) {
+        return;
+    }
     std::error_code ec;
     std::filesystem::remove(locker_record_path(), ec);
 }

@@ -761,7 +761,7 @@ int main(int argc, char** argv)
         CHECK(reply == "OK locked 80\n" || reply == "OK locked 81\n");
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(read_count(count_file) == 1);
-        latch::clear_locker_record();
+        latch::clear_locker_record(direct);
         signal_child(direct, SIGKILL);
         reap_child(direct);
         bool unlocked = false;
@@ -840,8 +840,14 @@ int main(int argc, char** argv)
         std::string reply;
         CHECK(latch::ask_daemon("lock", reply));
         CHECK(reply == "OK\n");
+        const auto held = latch::read_locker_record();
+        CHECK(held.has_value());
+        // A different process must not be able to drop this locker's record.
+        latch::clear_locker_record(getpid());
         CHECK(latch::read_locker_record().has_value());
-        latch::clear_locker_record();
+        if (held) {
+            latch::clear_locker_record(held->pid);
+        }
         bool unlocked = false;
         for (int i = 0; i < 40 && !unlocked; ++i) {
             unlocked = latch::ask_daemon("status", reply) && reply == "OK unlocked\n";
