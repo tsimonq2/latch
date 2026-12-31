@@ -2,9 +2,11 @@
 #include "lock_view.hpp"
 
 #include <QApplication>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 
@@ -49,6 +51,46 @@ int main(int argc, char** argv)
     const QColor corner = image.pixelColor(1, 1);
     CHECK(std::abs(corner.red() - background.red()) <= 2);
     CHECK(std::abs(corner.blue() - background.blue()) <= 2);
+
+    auto field_span = [&](int width, int height) {
+        latch::PaintRequest paint;
+        paint.width = width;
+        paint.height = height;
+        paint.logical_width = width;
+        paint.logical_height = height;
+        paint.show_field = true;
+        paint.focused = true;
+        paint.typed = 4;
+        QImage image(width, height, QImage::Format_RGB32);
+        image.fill(QColor(0x1a, 0x1c, 0x1e));
+        latch::render_lock_frame(config, paint, image.bits(), image.bytesPerLine());
+        const QColor accent(0x4c, 0x8d, 0xff);
+        int min_x = width;
+        int max_x = -1;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const QColor pixel = image.pixelColor(x, y);
+                if (std::abs(pixel.red() - accent.red()) <= 24 &&
+                    std::abs(pixel.green() - accent.green()) <= 24 &&
+                    std::abs(pixel.blue() - accent.blue()) <= 24) {
+                    min_x = std::min(min_x, x);
+                    max_x = std::max(max_x, x);
+                }
+            }
+        }
+        return std::pair<int, int>{min_x, max_x};
+    };
+    const auto span_720 = field_span(1280, 720);
+    CHECK(span_720.first >= 420);
+    CHECK(span_720.second <= 860);
+    CHECK(span_720.first < span_720.second);
+    const int center_720 = (span_720.first + span_720.second) / 2;
+    CHECK(std::abs(center_720 - 640) <= 8);
+    const auto span_1080 = field_span(1920, 1080);
+    CHECK(span_1080.first >= 740);
+    CHECK(span_1080.second <= 1180);
+    const int center_1080 = (span_1080.first + span_1080.second) / 2;
+    CHECK(std::abs(center_1080 - 960) <= 8);
 
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

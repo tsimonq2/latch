@@ -67,9 +67,6 @@ LockView::LockView(QWidget* parent)
     field_->setAccessibleName(QStringLiteral("Password"));
     field_->setClearButtonEnabled(false);
     field_->setFrame(false);
-    auto* effect = new QGraphicsOpacityEffect(column_);
-    effect->setOpacity(1);
-    column_->setGraphicsEffect(effect);
     apply(Config{}, true);
 }
 
@@ -139,10 +136,20 @@ void LockView::set_focused(bool focused)
 
 void LockView::set_column_opacity(qreal opacity)
 {
-    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
-    if (effect) {
-        effect->setOpacity(opacity);
+    // A QGraphicsOpacityEffect at full opacity makes QWidget::render() paint
+    // the column at twice its offset. Attach the effect only while fading.
+    if (opacity >= 0.999) {
+        if (column_->graphicsEffect() != nullptr) {
+            column_->setGraphicsEffect(nullptr);
+        }
+        return;
     }
+    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
+    if (effect == nullptr) {
+        effect = new QGraphicsOpacityEffect(column_);
+        column_->setGraphicsEffect(effect);
+    }
+    effect->setOpacity(std::clamp(opacity, 0.0, 1.0));
 }
 
 QLineEdit* LockView::password_field() const
