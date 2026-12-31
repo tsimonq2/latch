@@ -205,16 +205,46 @@ add_custom_command(
 add_custom_target(latch_man ALL DEPENDS ${LATCH_MAN1} ${LATCH_MAN5})
 
 include(GNUInstallDirs)
+
+# Prefix /usr must land PAM and XDG files in /etc. Other prefixes use the
+# GNUInstallDirs sysconfdir, which is /usr/local/etc or /etc/opt/<prefix>.
+set(LATCH_SYSCONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}")
+if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
+    set(LATCH_SYSCONFDIR "/etc")
+endif()
+set(LATCH_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
+set(LATCH_SERVICE_FILE ${CMAKE_CURRENT_BINARY_DIR}/latch.service)
+configure_file(data/latch.service.in ${LATCH_SERVICE_FILE} @ONLY)
+
+set(LATCH_SYSTEMD_USER_UNIT_DIR "" CACHE PATH "Install directory for systemd user units")
+if(NOT LATCH_SYSTEMD_USER_UNIT_DIR)
+    set(LATCH_SYSTEMD_USER_UNIT_DIR "lib/systemd/user")
+    if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/")
+        pkg_check_modules(SYSTEMD_UNIT QUIET systemd)
+        if(SYSTEMD_UNIT_FOUND)
+            pkg_get_variable(LATCH_SYSTEMD_USER_UNIT_FROM_PC systemd systemduserunitdir)
+            if(LATCH_SYSTEMD_USER_UNIT_FROM_PC)
+                set(LATCH_SYSTEMD_USER_UNIT_DIR "${LATCH_SYSTEMD_USER_UNIT_FROM_PC}")
+            endif()
+        endif()
+    endif()
+endif()
+
 install(TARGETS latch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES ${LATCH_MAN1} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 install(FILES ${LATCH_MAN5} DESTINATION ${CMAKE_INSTALL_MANDIR}/man5)
-install(FILES data/latch.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
+install(FILES ${LATCH_SERVICE_FILE} DESTINATION ${LATCH_SYSTEMD_USER_UNIT_DIR})
 install(FILES data/io.github.tsimonq2.latch.desktop data/io.github.tsimonq2.latch.settings.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES data/latch-autostart.desktop DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/autostart
+install(FILES data/latch-autostart.desktop DESTINATION ${LATCH_SYSCONFDIR}/xdg/autostart
         RENAME io.github.tsimonq2.latch.desktop)
-install(FILES data/config.yaml DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/latch)
-install(FILES data/pam/latch DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/pam.d)
+install(FILES data/config.yaml DESTINATION ${LATCH_SYSCONFDIR}/xdg/latch)
+install(FILES data/pam/latch DESTINATION ${LATCH_SYSCONFDIR}/pam.d)
+
+add_test(NAME install_layout COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_layout.sh
+         ${CMAKE_BINARY_DIR} ${CMAKE_INSTALL_PREFIX} ${LATCH_SYSCONFDIR}
+         ${LATCH_SYSTEMD_USER_UNIT_DIR} ${LATCH_BINDIR})
+set_tests_properties(install_layout PROPERTIES TIMEOUT 60)
 
 add_executable(spawn_path_test tests/spawn_path_test.cpp)
 target_link_libraries(spawn_path_test PRIVATE latch_compiler)

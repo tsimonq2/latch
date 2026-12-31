@@ -6,7 +6,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/latch daemon
+ExecStart=@LATCH_BINDIR@/latch daemon
 Restart=on-failure
 RestartSec=1
 
