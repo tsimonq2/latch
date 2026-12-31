@@ -73,6 +73,9 @@ int main(int argc, char** argv)
             return 1;
         }
         std::cout << reply;
+        if (invocation.command == latch::Invocation::Command::Reload && reply.rfind("ERR", 0) == 0) {
+            return 1;
+        }
         return 0;
     }
 
@@ -129,11 +132,7 @@ int main(int argc, char** argv)
         auto reload = [invocation]() -> std::expected<latch::Config, std::string> {
             auto again = latch::load_config(latch::request_from_environment(invocation.config));
             if (!again) {
-                if (invocation.config.has_value()) {
-                    return std::unexpected(again.error());
-                }
-                std::cerr << "latch: " << again.error() << "; using compiled defaults\n";
-                again = latch::Loaded{};
+                return std::unexpected(again.error());
             }
             if (!invocation.pam_service.empty()) {
                 again->config.auth.pam_service = invocation.pam_service;

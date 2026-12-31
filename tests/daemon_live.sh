@@ -66,6 +66,15 @@ if [ "$explicit_rc" -ne 4 ]; then
     echo "explicit missing config should exit 4" >&2
     exit 1
 fi
+set +e
+"$latch" reload >/tmp/latch-reload.out 2>/tmp/latch-reload.err
+reload_rc=$?
+set -e
+if [ "$reload_rc" -ne 1 ]; then
+    echo "reload of a broken config should exit 1" >&2
+    cat /tmp/latch-reload.out /tmp/latch-reload.err >&2
+    exit 1
+fi
 
 "$latch" daemon
 exit 0
