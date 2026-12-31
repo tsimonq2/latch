@@ -11,6 +11,7 @@
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <poll.h>
@@ -379,6 +380,12 @@ void maybe_ready(Client& client)
         }
     }
     client.ready_sent = true;
+    if (client.request.ready_fd >= 0) {
+        const int flags = fcntl(client.request.ready_fd, F_GETFD);
+        if (flags >= 0) {
+            (void)fcntl(client.request.ready_fd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    }
     if (client.request.on_ready) {
         client.request.on_ready();
     }

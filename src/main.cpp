@@ -11,8 +11,10 @@
 #include <QApplication>
 #include <QCoreApplication>
 
+#include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 
 #include <csignal>
 #include <chrono>
@@ -136,6 +138,17 @@ int main(int argc, char** argv)
     const bool forced = invocation.require_lock || invocation.config.has_value() || !invocation.pam_service.empty() ||
                         invocation.ready_fd >= 0;
     std::string reply;
+    if (invocation.ready_fd >= 0) {
+        const int flags = fcntl(invocation.ready_fd, F_GETFL);
+        struct stat info {};
+        const bool writable = flags >= 0 && ((flags & O_ACCMODE) == O_WRONLY || (flags & O_ACCMODE) == O_RDWR);
+        if (fcntl(invocation.ready_fd, F_GETFD) == -1 || fstat(invocation.ready_fd, &info) != 0 || !S_ISFIFO(info.st_mode) ||
+            !writable) {
+            std::cerr << "latch: ready fd is not a writable pipe\n";
+            return 4;
+        }
+    }
+
     if (!forced && latch::ask_daemon("lock", reply)) {
         while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
             reply.pop_back();

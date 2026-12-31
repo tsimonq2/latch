@@ -195,6 +195,8 @@ set_tests_properties(cli_missing_config PROPERTIES
     ENVIRONMENT "HOME=/nonexistent;XDG_CONFIG_HOME=/nonexistent;XDG_CONFIG_DIRS=/nonexistent")
 add_test(NAME cli_bad_fd COMMAND latch --ready-fd 1)
 set_tests_properties(cli_bad_fd PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_closed_ready_fd COMMAND latch --ready-fd 99 --require-lock lock)
+set_tests_properties(cli_closed_ready_fd PROPERTIES WILL_FAIL TRUE)
 add_test(NAME cli_missing_pam COMMAND latch --pam-service latch-service-that-does-not-exist --require-lock lock)
 set_tests_properties(cli_missing_pam PROPERTIES WILL_FAIL TRUE)
 add_test(NAME daemon_live COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/daemon_live.sh $<TARGET_FILE:latch>)
