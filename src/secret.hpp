@@ -6,9 +6,9 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -21,12 +21,12 @@ class SecretBuffer {
 public:
     static constexpr std::size_t capacity = 1024;
 
-    SecretBuffer() { lock_pages(); }
+    SecretBuffer() { map_pages(); }
     SecretBuffer(const SecretBuffer&) = delete;
     SecretBuffer& operator=(const SecretBuffer&) = delete;
     SecretBuffer(SecretBuffer&& other) noexcept
     {
-        lock_pages();
+        map_pages();
         take(other);
     }
     SecretBuffer& operator=(SecretBuffer&& other) noexcept
@@ -40,13 +40,16 @@ public:
     ~SecretBuffer()
     {
         wipe();
-        unlock_pages();
+        if (mapped_ > 0) {
+            // This also ends the page lock.
+            (void)munmap(data_, mapped_);
+        }
     }
 
     bool empty() const { return len_ == 0; }
     std::size_t size() const { return len_; }
     int codepoints() const { return codepoints_; }
-    std::string_view view() const { return {data_.data(), len_}; }
+    std::string_view view() const { return {data_, len_}; }
 
     // False when the buffer cannot hold the whole sequence.
     bool append_utf8(std::string_view text);
@@ -55,39 +58,39 @@ public:
 
 private:
     void take(SecretBuffer& other);
-    void lock_pages();
-    void unlock_pages();
+    void map_pages();
 
-    alignas(4096) std::array<char, capacity> data_{};
+    // Page locks do not nest. Each buffer has its own mapping, so that the end
+    // of one cannot unlock a page that another still uses, whatever the page
+    // size is. The array is used only when the mapping fails.
+    std::array<char, capacity> fallback_{};
+    char* data_ = fallback_.data();
+    std::size_t mapped_ = 0;
     std::size_t len_ = 0;
     int codepoints_ = 0;
-    bool pages_locked_ = false;
 };
 
-inline void SecretBuffer::lock_pages()
+inline void SecretBuffer::map_pages()
 {
-    if (mlock(data_.data(), data_.size()) == 0) {
-        pages_locked_ = true;
-    } else if (errno == EAGAIN || errno == ENOMEM || errno == EPERM) {
-        static bool warned = false;
-        if (!warned) {
-            std::fprintf(stderr, "latch: mlock failed: %s\n", std::strerror(errno));
-            warned = true;
-        }
-    }
     const long page = sysconf(_SC_PAGESIZE);
-    if (page > 0 && (reinterpret_cast<std::uintptr_t>(data_.data()) % static_cast<std::uintptr_t>(page)) == 0) {
-        (void)madvise(data_.data(), data_.size(), MADV_DONTDUMP);
-    }
-}
-
-inline void SecretBuffer::unlock_pages()
-{
-    if (!pages_locked_) {
+    if (page <= 0) {
         return;
     }
-    (void)munlock(data_.data(), data_.size());
-    pages_locked_ = false;
+    const auto unit = static_cast<std::size_t>(page);
+    const std::size_t bytes = (capacity + unit - 1) / unit * unit;
+    void* pages = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) {
+        return;
+    }
+    data_ = static_cast<char*>(pages);
+    mapped_ = bytes;
+    (void)madvise(data_, mapped_, MADV_DONTDUMP);
+    if (mlock(data_, mapped_) != 0) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "latch: mlock failed: %s\n", std::strerror(errno));
+        }
+    }
 }
 
 inline void SecretBuffer::take(SecretBuffer& other)
@@ -95,14 +98,14 @@ inline void SecretBuffer::take(SecretBuffer& other)
     len_ = other.len_;
     codepoints_ = other.codepoints_;
     if (len_ > 0) {
-        std::memcpy(data_.data(), other.data_.data(), len_);
+        std::memcpy(data_, other.data_, len_);
     }
     other.wipe();
 }
 
 inline void SecretBuffer::wipe()
 {
-    explicit_bzero(data_.data(), data_.size());
+    explicit_bzero(data_, capacity);
     len_ = 0;
     codepoints_ = 0;
 }
@@ -112,7 +115,7 @@ inline bool SecretBuffer::append_utf8(std::string_view text)
     if (text.empty() || len_ + text.size() > capacity) {
         return false;
     }
-    std::memcpy(data_.data() + len_, text.data(), text.size());
+    std::memcpy(data_ + len_, text.data(), text.size());
     len_ += text.size();
     for (unsigned char byte : text) {
         if ((byte & 0xc0) != 0x80) {
@@ -130,7 +133,7 @@ inline void SecretBuffer::pop_codepoint()
     do {
         --len_;
     } while (len_ > 0 && (static_cast<unsigned char>(data_[len_]) & 0xc0) == 0x80);
-    explicit_bzero(data_.data() + len_, data_.size() - len_);
+    explicit_bzero(data_ + len_, capacity - len_);
     if (codepoints_ > 0) {
         --codepoints_;
     }

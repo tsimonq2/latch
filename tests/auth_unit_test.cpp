@@ -1,13 +1,17 @@
 #include "auth_test.hpp"
 #include "check.hpp"
+#include "secret.hpp"
 
 #include <security/pam_appl.h>
+#include <unistd.h>
 
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 
@@ -85,10 +89,60 @@ latch::PamCalls calls()
     return {pam_start, pam_authenticate, pam_acct, pam_setcred, pam_end, pam_strerror, lookup_user};
 }
 
+// The memory lock state that the kernel reports for the mapping at an address.
+std::string mapping_flags(const void* address)
+{
+    std::ifstream in("/proc/self/smaps");
+    const auto want = reinterpret_cast<unsigned long>(address);
+    bool here = false;
+    for (std::string line; std::getline(in, line);) {
+        unsigned long from = 0;
+        unsigned long to = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx ", &from, &to) == 2) {
+            here = want >= from && want < to;
+        } else if (here && line.rfind("VmFlags:", 0) == 0) {
+            return line + " ";
+        }
+    }
+    return {};
+}
+
+void test_secret_pages()
+{
+    latch::SecretBuffer kept;
+    CHECK(kept.append_utf8("secret"));
+    const char* page = kept.view().data();
+    CHECK(reinterpret_cast<unsigned long>(page) % static_cast<unsigned long>(sysconf(_SC_PAGESIZE)) == 0);
+    const bool locked = mapping_flags(page).find(" lo ") != std::string::npos;
+    CHECK(mapping_flags(page).find(" dd ") != std::string::npos);
+    {
+        latch::SecretBuffer other;
+        CHECK(other.append_utf8("other"));
+        CHECK(other.view().data() != page);
+        latch::SecretBuffer moved = std::move(other);
+        CHECK(moved.view() == "other");
+        CHECK(other.empty());
+        kept = std::move(moved);
+        CHECK(moved.empty());
+    }
+    // The buffers above are gone. This one keeps its page, content and lock.
+    CHECK(kept.view().data() == page);
+    CHECK(kept.view() == "other");
+    CHECK(kept.append_utf8("\xc3\xa9"));
+    CHECK(kept.codepoints() == 6);
+    kept.pop_codepoint();
+    CHECK(kept.view() == "other");
+    CHECK((mapping_flags(page).find(" lo ") != std::string::npos) == locked);
+    const std::string_view before = kept.view();
+    kept.wipe();
+    CHECK(before == std::string_view("\0\0\0\0\0", 5));
+}
+
 } // namespace
 
 int main()
 {
+    test_secret_pages();
     const auto empty = latch::authenticate_with(calls(), "latch", "", true);
     CHECK(!empty.ok);
     CHECK(empty.message == "empty password");
