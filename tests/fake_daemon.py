@@ -9,11 +9,11 @@ mode = sys.argv[1]
 directory = os.path.join(os.environ["XDG_RUNTIME_DIR"], "latch")
 os.makedirs(directory, mode=0o700, exist_ok=True)
 path = os.path.join(directory, "control.sock")
-if os.path.exists(path):
-    os.unlink(path)
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-server.bind(path)
+server.bind(path + ".new")
 server.listen(4)
+# The socket appears under its real name only once it accepts connections.
+os.rename(path + ".new", path)
 while True:
     client, _ = server.accept()
     client.recv(256)

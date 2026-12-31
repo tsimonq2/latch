@@ -33,7 +33,13 @@ export FAKE_LOCKER_COUNT="$root/spawns"
 
 python3 "$(dirname "$0")/fake_login1.py" >"$root/login1.log" 2>&1 &
 login_pid=$!
-sleep 0.2
+i=0
+until dbus-send --bus="$DBUS_SYSTEM_BUS_ADDRESS" --print-reply --dest=org.freedesktop.DBus / \
+    org.freedesktop.DBus.NameHasOwner string:org.freedesktop.login1 2>/dev/null | grep -q true; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || { echo "fake login1 did not start" >&2; exit 1; }
+    sleep 0.05
+done
 
 "$latch" daemon >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
@@ -62,15 +68,24 @@ if [ ! -f "$LATCH_INHIBIT_FD_FILE" ]; then
 fi
 
 : >"$LATCH_SLEEP_TRIGGER"
-sleep 1
-count=$(grep -c 'latch: spawn locker' "$root/daemon.log" || true)
+count=0
+i=0
+while [ "$count" -lt 2 ] && [ "$i" -lt 60 ]; do
+    sleep 0.05
+    count=$(grep -c 'latch: spawn locker' "$root/daemon.log" || true)
+    i=$((i + 1))
+done
 if [ "$count" -lt 2 ]; then
     echo "locker was not retried after exiting before ready: $count" >&2
     cat "$root/daemon.log" >&2 || true
     exit 1
 fi
 
-sleep 4
+i=0
+while ! grep -q 'releasing sleep delay' "$root/daemon.log" && [ "$i" -lt 160 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
 if ! grep -q 'releasing sleep delay' "$root/daemon.log"; then
     echo "missing release log" >&2
     cat "$root/daemon.log" >&2 || true

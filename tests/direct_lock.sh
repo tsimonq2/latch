@@ -39,7 +39,6 @@ start() {
         [ "$n" -lt 100 ] || fail "fake daemon did not start"
         sleep 0.05
     done
-    sleep 0.1
 }
 # expect MODE EXIT MIN_SECONDS MAX_SECONDS
 expect() {
