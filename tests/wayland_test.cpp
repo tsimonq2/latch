@@ -77,6 +77,9 @@ struct Mock {
     std::vector<uint32_t> retry_keys;
     bool retry_sent = false;
     std::atomic<int> auth_attempts{0};
+    // The client drops keys while it checks a password, so the second attempt
+    // waits until the first failure is on screen.
+    std::atomic<bool> failure_painted{false};
     int surfaces = 0;
     std::thread thread;
     struct Tagged {
@@ -498,7 +501,7 @@ void Mock::loop()
                 delayed_lock_surface = nullptr;
             }
         }
-        if (!retry_keys.empty() && !retry_sent && !type_password && auth_attempts.load() >= 1 &&
+        if (!retry_keys.empty() && !retry_sent && !type_password && failure_painted.load() &&
             keyboard != nullptr) {
             uint32_t serial = 40;
             for (uint32_t key : retry_keys) {
@@ -839,7 +842,10 @@ void test_auth_resets_pending_compose()
         }
         return latch::AuthReply{password == "e", {}};
     };
-    request.paint = [](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+    request.paint = [&mock](const latch::PaintRequest& paint, uint8_t* pixels, int stride) {
+        if (paint.failed && !paint.checking) {
+            mock.failure_painted = true;
+        }
         for (int y = 0; y < paint.height; ++y) {
             auto* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(stride);
             for (int x = 0; x < paint.width; ++x) {
