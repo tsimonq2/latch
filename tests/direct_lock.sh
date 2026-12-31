@@ -57,6 +57,14 @@ start truncated
 expect truncated 5 0 3
 start slow
 expect slow 0 0 3
+start busy
+n=0
+until [ -e "$sock.full" ]; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || fail "the accept queue was not filled"
+    sleep 0.05
+done
+expect busy 0 0 4
 start silent
 expect silent 5 7 10
 grep -q 'did not answer' "$root/err" || fail "the timeout was not shown"

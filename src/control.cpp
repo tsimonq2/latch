@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -95,7 +96,13 @@ bool ask_daemon(const std::string& command, std::string& reply)
         return false;
     }
     std::memcpy(address.sun_path, text.data(), text.size() + 1);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+    int connected = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+    // A full accept queue is EAGAIN, and poll() cannot wait for it.
+    while (connected != 0 && (errno == EAGAIN || errno == EINTR) && remaining_ms(deadline) > 0) {
+        (void)poll(nullptr, 0, std::min(20, remaining_ms(deadline)));
+        connected = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+    }
+    if (connected != 0) {
         if (errno != EINPROGRESS || !wait_fd(fd, POLLOUT, deadline)) {
             close(fd);
             return false;
