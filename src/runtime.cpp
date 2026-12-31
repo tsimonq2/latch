@@ -253,7 +253,7 @@ private:
         }
         pending_lock_clients_.push_back(client);
         daemon_.on_lock_request();
-        if (child_pid_ <= 0 && !daemon_.covered()) {
+        if (child_pid_ <= 0 && !daemon_.covered() && !recovering_) {
             finish_lock_clients("ERR lock failed\n");
             return;
         }
