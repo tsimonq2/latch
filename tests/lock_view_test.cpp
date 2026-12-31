@@ -28,6 +28,12 @@ int main(int argc, char** argv)
     CHECK(view.password_field()->y() == field_y);
     view.set_failed(true, "Account locked");
     CHECK(view.fail_label()->text() == QStringLiteral("Account locked"));
+    view.set_failed(true,
+                    "This account is locked. Contact the administrator and wait fifteen minutes "
+                    "before trying the password again.");
+    CHECK(view.fail_label()->wordWrap());
+    CHECK(view.fail_label()->height() > 20);
+    CHECK(view.password_field()->y() == field_y);
     view.set_failed(false);
     CHECK(view.fail_label()->text().isEmpty());
     CHECK(view.password_field()->y() == field_y);

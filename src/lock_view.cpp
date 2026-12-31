@@ -61,7 +61,8 @@ LockView::LockView(QWidget* parent)
     date_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     other_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     other_->setWordWrap(true);
-    fail_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    fail_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    fail_->setWordWrap(true);
     field_->setEchoMode(QLineEdit::Password);
     field_->setAccessibleName(QStringLiteral("Password"));
     field_->setClearButtonEnabled(false);
@@ -114,6 +115,7 @@ void LockView::set_failed(bool failed, std::string_view detail)
     const std::string& text = fail_detail_.empty() ? config_.ui.fail_text : fail_detail_;
     fail_->setText(failed ? QString::fromStdString(text) : QString());
     restyle();
+    relayout();
 }
 
 void LockView::set_checking(bool checking)
@@ -205,15 +207,21 @@ void LockView::relayout()
     const int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
     constexpr int date_px = 16;
     constexpr int field_h = 44;
-    constexpr int fail_h = 20;
-    const int column_height = clock_px + 8 + date_px + 36 + field_h + 8 + fail_h;
+    int fail_h = 20;
+    if (!fail_->text().isEmpty()) {
+        fail_->setGeometry(0, 0, column_width, 20);
+        fail_h = std::max(20, fail_->heightForWidth(column_width));
+    }
+    const int field_y = clock_px + 8 + date_px + 36;
     const int x = std::max(0, (width - column_width) / 2);
-    int y = static_cast<int>(height * 0.46) - column_height / 2;
+    int y = static_cast<int>(height * 0.46) - (clock_px + 8 + date_px + 36 + field_h + 8 + 20) / 2;
     y = std::max(24, y);
+    const int max_fail = std::max(20, height - y - field_y - field_h - 8 - 24);
+    fail_h = std::min(fail_h, max_fail);
+    const int column_height = field_y + field_h + 8 + fail_h;
     column_->setGeometry(x, y, column_width, column_height);
     clock_->setGeometry(0, 0, column_width, clock_px);
     date_->setGeometry(0, clock_px + 8, column_width, date_px);
-    const int field_y = clock_px + 8 + date_px + 36;
     field_->setGeometry(0, field_y, column_width, field_h);
     other_->setGeometry(0, field_y, column_width, field_h);
     fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
