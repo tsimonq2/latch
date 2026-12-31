@@ -59,6 +59,14 @@ if [ "$lock_rc" -eq 4 ]; then
     cat "$dir/lock.err" >&2
     exit 1
 fi
+# The system file still applies when the user file is broken.
+mkdir -p "$dir/system/latch"
+printf 'version: 1\nauth:\n  pam_service: site\n' > "$dir/system/latch/config.yaml"
+if ! XDG_CONFIG_DIRS="$dir/system" "$latch" --print-config 2>"$dir/print.err" | grep -q '^auth.pam_service=site$'; then
+    echo "a broken user config hid the system config" >&2
+    exit 1
+fi
+grep -q 'using the system configuration' "$dir/print.err"
 set +e
 "$latch" --config "$dir/missing.yaml" lock
 explicit_rc=$?

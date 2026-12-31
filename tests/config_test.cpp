@@ -183,6 +183,42 @@ void test_errors(const fs::path& root)
     CHECK(xdg.config_dirs[0] == "/etc/xdg");
 }
 
+void test_fallback(const fs::path& root)
+{
+    latch::LoadRequest request;
+    request.config_home = root / "fallback-home";
+    request.config_dirs = {root / "fallback-system"};
+    const auto user = *request.config_home / "latch" / "config.yaml";
+    const auto system = request.config_dirs[0] / "latch" / "config.yaml";
+    const std::string broken = "version: 1\nui:\n  nope: 1\n";
+    write_file(system, "version: 1\nauth:\n  pam_service: site\n");
+
+    write_file(user, broken);
+    std::vector<std::string> problems;
+    auto loaded = latch::load_config_or_fall_back(request, problems);
+    CHECK(loaded.config.auth.pam_service == "site");
+    CHECK(problems.size() == 1);
+
+    write_file(system, broken);
+    problems.clear();
+    loaded = latch::load_config_or_fall_back(request, problems);
+    CHECK(loaded.config.auth.pam_service == "latch");
+    CHECK(problems.size() == 2);
+
+    write_file(user, "version: 1\nui:\n  prompt: Mine\n");
+    problems.clear();
+    loaded = latch::load_config_or_fall_back(request, problems);
+    CHECK(loaded.config.ui.prompt == "Mine");
+    CHECK(problems.size() == 1);
+
+    write_file(system, "version: 1\nauth:\n  pam_service: site\n");
+    problems.clear();
+    loaded = latch::load_config_or_fall_back(request, problems);
+    CHECK(loaded.config.ui.prompt == "Mine");
+    CHECK(loaded.config.auth.pam_service == "site");
+    CHECK(problems.empty());
+}
+
 } // namespace
 
 int main()
@@ -192,6 +228,7 @@ int main()
     test_layers(root);
     test_outputs_and_sparse(root);
     test_errors(root);
+    test_fallback(root);
     fs::remove_all(root);
     if (latch_failures != 0) {
         std::cerr << latch_failures << " checks failed\n";

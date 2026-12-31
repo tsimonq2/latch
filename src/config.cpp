@@ -566,6 +566,32 @@ std::expected<Loaded, std::string> load_config(const LoadRequest& request)
     return loaded;
 }
 
+Loaded load_config_or_fall_back(const LoadRequest& request, std::vector<std::string>& problems)
+{
+    auto loaded = load_config(request);
+    if (loaded) {
+        return *loaded;
+    }
+    LoadRequest system = request;
+    system.only_file.reset();
+    system.config_home.reset();
+    auto fallback = load_config(system);
+    if (fallback) {
+        problems.push_back(loaded.error() + "; using the system configuration");
+        return *fallback;
+    }
+    LoadRequest user = request;
+    user.only_file.reset();
+    user.config_dirs.clear();
+    if (auto own = load_config(user)) {
+        problems.push_back(fallback.error() + "; ignoring the system configuration");
+        return *own;
+    }
+    problems.push_back(loaded.error());
+    problems.push_back(fallback.error() + "; using compiled defaults");
+    return {};
+}
+
 LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
                              std::string_view config_home,
                              bool home_set,

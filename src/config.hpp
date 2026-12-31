@@ -94,6 +94,11 @@ struct ResolvedOutput {
 
 std::expected<Loaded, std::string> load_config(const LoadRequest& request);
 
+// For locking: a broken user file falls back to the system files, and broken
+// system files fall back to the compiled defaults. Each problem is reported.
+// A request for one explicit file has no fallback; use load_config for that.
+Loaded load_config_or_fall_back(const LoadRequest& request, std::vector<std::string>& problems);
+
 // XDG_CONFIG_HOME and XDG_CONFIG_DIRS. Relative values are ignored.
 LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
                              std::string_view config_home,

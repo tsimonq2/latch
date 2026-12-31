@@ -21,6 +21,7 @@
 #include <chrono>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -80,14 +81,18 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    auto loaded = latch::load_config(latch::request_from_environment(invocation.config));
+    const auto load_request = latch::request_from_environment(invocation.config);
+    auto loaded = latch::load_config(load_request);
     if (!loaded) {
         if (invocation.config.has_value()) {
             std::cerr << loaded.error() << "\n";
             return 4;
         }
-        std::cerr << "latch: " << loaded.error() << "; using compiled defaults\n";
-        loaded = latch::Loaded{};
+        std::vector<std::string> problems;
+        loaded = latch::load_config_or_fall_back(load_request, problems);
+        for (const auto& problem : problems) {
+            std::cerr << "latch: " << problem << "\n";
+        }
     }
     if (invocation.print_config) {
         std::cout << latch::print_config(*loaded, invocation.show_origin);
