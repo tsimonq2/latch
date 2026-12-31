@@ -326,14 +326,31 @@ void SettingsWindow::refresh()
     }
 }
 
+std::string settings_reload_message()
+{
+    std::string reply;
+    if (!ask_daemon("reload", reply)) {
+        return {};
+    }
+    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+        reply.pop_back();
+    }
+    if (reply.rfind("ERR", 0) == 0) {
+        return "Saved, but the running daemon did not apply the new settings.";
+    }
+    return {};
+}
+
 void SettingsWindow::save()
 {
     if (auto wrote = model_.save(home_); !wrote) {
         QMessageBox::warning(this, QStringLiteral("Latch Settings"), QString::fromStdString(wrote.error()));
         return;
     }
-    std::string reply;
-    (void)ask_daemon("reload", reply);
+    const auto reload = settings_reload_message();
+    if (!reload.empty()) {
+        QMessageBox::warning(this, QStringLiteral("Latch Settings"), QString::fromStdString(reload));
+    }
 }
 
 void SettingsWindow::build()

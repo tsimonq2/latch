@@ -38,6 +38,10 @@ private:
     std::optional<std::filesystem::path> only_file_;
 };
 
+// Empty when the daemon applied the saved config or is not running.
+// Otherwise a message that the file was saved but not applied.
+std::string settings_reload_message();
+
 class SettingsWindow : public QWidget {
 public:
     explicit SettingsWindow(SettingsModel model, std::filesystem::path config_home, QWidget* parent = nullptr);

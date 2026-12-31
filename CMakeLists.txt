@@ -119,6 +119,8 @@ add_test(NAME lock_view COMMAND lock_view_test)
 add_executable(settings_test tests/settings_test.cpp)
 target_link_libraries(settings_test PRIVATE latch_ui Qt6::Widgets)
 target_include_directories(settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(settings_test PRIVATE LATCH_BIN="$<TARGET_FILE:latch>")
+add_dependencies(settings_test latch)
 latch_warnings(settings_test)
 add_test(NAME settings COMMAND settings_test)
 

@@ -1,14 +1,21 @@
 #include "check.hpp"
+#include "control.hpp"
 #include "settings.hpp"
 
 #include "lock_view.hpp"
 
 #include <QApplication>
 
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -130,6 +137,37 @@ int main(int argc, char** argv)
     std::ifstream xdg_in(xdg_target);
     std::string xdg_text((std::istreambuf_iterator<char>(xdg_in)), {});
     CHECK(xdg_text.find("Xdg link") != std::string::npos);
+
+    {
+        const auto runtime = root / "run";
+        fs::create_directories(runtime);
+        fs::permissions(runtime, fs::perms::owner_all);
+        setenv("XDG_RUNTIME_DIR", runtime.c_str(), 1);
+        setenv("XDG_CONFIG_HOME", (root / "reload-home").c_str(), 1);
+        setenv("XDG_CONFIG_DIRS", (root / "reload-xdg").c_str(), 1);
+        write_file(root / "reload-home" / "latch" / "config.yaml", "version: 1\nui:\n  nope: true\n");
+        const pid_t daemon = fork();
+        CHECK(daemon >= 0);
+        if (daemon == 0) {
+            execl(LATCH_BIN, LATCH_BIN, "daemon", nullptr);
+            _exit(127);
+        }
+        bool answered = false;
+        for (int i = 0; i < 50; ++i) {
+            std::string reply;
+            if (latch::ask_daemon("status", reply)) {
+                answered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(answered);
+        const auto message = latch::settings_reload_message();
+        CHECK(message.find("did not apply") != std::string::npos);
+        kill(daemon, SIGTERM);
+        int status = 0;
+        waitpid(daemon, &status, 0);
+    }
 
     fs::remove_all(root);
     if (latch_failures != 0) {
