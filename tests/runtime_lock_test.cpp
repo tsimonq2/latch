@@ -70,6 +70,30 @@ bool wait_for_count(const std::filesystem::path& path, int want, std::chrono::mi
     return read_count(path) >= want;
 }
 
+bool live_starting_record()
+{
+    const auto record = latch::read_locker_record();
+    return record.has_value() && !record->covered && latch::record_is_live(*record);
+}
+
+// The fake locker can publish its spawn count before the daemon writes the
+// starting record. Wait until that record names a live process.
+bool wait_for_starting_record(std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (live_starting_record()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (live_starting_record()) {
+        return true;
+    }
+    std::fprintf(stderr, "timed out waiting for a live starting locker record\n");
+    return false;
+}
+
 bool wait_for_status(const std::string& prefix, std::chrono::milliseconds limit)
 {
     const auto deadline = std::chrono::steady_clock::now() + limit;
@@ -439,6 +463,7 @@ void run_restart_while_starting_case(bool covers)
     CHECK(wait_for_socket(sock));
     const int client = send_lock(sock);
     CHECK(wait_for_count(count_file, 1, std::chrono::milliseconds(1000)));
+    CHECK(wait_for_starting_record(std::chrono::milliseconds(1000)));
     const auto starting = latch::read_locker_record();
     CHECK(starting.has_value() && !starting->covered);
     const pid_t locker = starting ? starting->pid : -1;
@@ -494,6 +519,7 @@ void run_covered_before_record_case()
     CHECK(wait_for_socket(sock));
     const int client = send_lock(sock);
     CHECK(wait_for_count(count_file, 1, std::chrono::milliseconds(1000)));
+    CHECK(wait_for_starting_record(std::chrono::milliseconds(1000)));
     const auto starting = latch::read_locker_record();
     CHECK(starting.has_value() && !starting->covered);
     const pid_t locker = starting ? starting->pid : -1;
