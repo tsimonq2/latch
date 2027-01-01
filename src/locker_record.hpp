@@ -157,8 +157,16 @@ inline bool write_locker_record(pid_t pid, long long locked_at, bool covered = t
     if (!lock) {
         return false;
     }
-    if (const auto held = read_locker_record(); held && held->pid != pid && held->covered && record_is_live(*held)) {
-        return false;
+    if (const auto held = read_locker_record(); held && record_is_live(*held)) {
+        if (held->pid != pid && held->covered) {
+            return false;
+        }
+        // A locker that already covers the screen can publish its record before
+        // the daemon that started it records the start. The daemon must not
+        // turn that record back into a start.
+        if (!covered && held->covered && held->pid == pid && held->start == *start) {
+            return false;
+        }
     }
     std::string tmp = path.string() + ".XXXXXX";
     // mkstemp creates the file with mode 0600.

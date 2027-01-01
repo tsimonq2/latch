@@ -477,6 +477,54 @@ void run_restart_while_starting_case(bool covers)
     std::filesystem::remove_all(dir, ec);
 }
 
+// The locker covers the screen before the daemon records that it started, and
+// the daemon stops before it reads the ready byte. The next daemon must adopt
+// the locker, not watch it as one that is still starting and then kill it.
+void run_covered_before_record_case()
+{
+    const auto dir = make_runtime_dir();
+    CHECK(!dir.empty());
+    setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    setenv("FAKE_LOCKER_MODE", "hang", 1);
+    const auto count_file = dir / "spawns";
+    setenv("FAKE_LOCKER_COUNT", count_file.c_str(), 1);
+    const auto sock = dir / "latch" / "control.sock";
+    const pid_t before = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(before > 0);
+    CHECK(wait_for_socket(sock));
+    const int client = send_lock(sock);
+    CHECK(wait_for_count(count_file, 1, std::chrono::milliseconds(1000)));
+    const auto starting = latch::read_locker_record();
+    CHECK(starting.has_value() && !starting->covered);
+    const pid_t locker = starting ? starting->pid : -1;
+    CHECK(latch::write_locker_record(locker, latch::epoch_seconds() - 70));
+    // The daemon's own record of the start comes too late and must be refused.
+    CHECK(!latch::write_locker_record(locker, 0, false));
+    // Only the daemon stops, as with KillMode=process.
+    signal_child(before, SIGKILL);
+    reap_child(before);
+    close(client);
+    std::error_code ec;
+    std::filesystem::remove(sock, ec);
+
+    const pid_t after = start_daemon(std::filesystem::path(FAKE_LOCKER_PATH));
+    CHECK(after > 0);
+    CHECK(wait_for_socket(sock));
+    CHECK(wait_for_status("OK locked 7", std::chrono::milliseconds(1000)));
+    // Longer than the readiness watchdog of a locker that is still starting.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+    CHECK(signal_child(locker, 0));
+    CHECK(wait_for_status("OK locked", std::chrono::milliseconds(200)));
+    CHECK(read_count(count_file) == 1);
+    if (before > 0) {
+        kill(-before, SIGKILL);
+    }
+    stop_daemon(after);
+    signal_child(locker, SIGKILL);
+    unsetenv("FAKE_LOCKER_COUNT");
+    std::filesystem::remove_all(dir, ec);
+}
+
 // A locker that fails without taking the lock leaves nothing to recover.
 void run_failed_start_case()
 {
@@ -512,6 +560,7 @@ int main(int argc, char** argv)
         run_direct_during_recovery_case(true);
         run_restart_while_starting_case(true);
         run_restart_while_starting_case(false);
+        run_covered_before_record_case();
         run_failed_start_case();
         return latch_failures == 0 ? 0 : 1;
     }

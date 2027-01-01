@@ -96,6 +96,19 @@ int main()
     CHECK(overwritten == 0);
     CHECK(removed == 0);
 
+    // A locker covers the screen before the daemon that started it records the
+    // start. That late record must not hide the coverage.
+    remove();
+    CHECK(latch::write_locker_record(getpid(), 7));
+    CHECK(!latch::write_locker_record(getpid(), 0, false));
+    auto kept = latch::read_locker_record();
+    CHECK(kept && kept->covered && kept->locked_at == 7);
+    // A record that does not cover the screen yet can still be written again.
+    remove();
+    CHECK(latch::write_locker_record(getpid(), 9, false));
+    CHECK(latch::write_locker_record(getpid(), 9, false));
+    CHECK(latch::write_locker_record(getpid(), 9));
+
     struct stat info {};
     CHECK(stat((path.string() + ".lock").c_str(), &info) == 0);
     CHECK((info.st_mode & 0777) == 0600);
