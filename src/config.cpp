@@ -1,11 +1,16 @@
 #include "config.hpp"
 
+#include "auth.hpp"
 #include "contrast.hpp"
 
 #include <yaml-cpp/yaml.h>
 
 #include <fstream>
 #include <sstream>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace latch {
 namespace {
@@ -144,6 +149,9 @@ std::expected<void, std::string> take_int(const YAML::Node& map,
     }
     if (*value < 0) {
         return std::unexpected(origin_key + " must not be negative");
+    }
+    if (origin_key == "auth.fail_delay_ms" && *value > 10000) {
+        return std::unexpected("auth.fail_delay_ms must be at most 10000");
     }
     dest = *value;
     origin[origin_key] = who;
@@ -305,6 +313,9 @@ std::expected<void, std::string> apply_document(Config& config,
         if (auto step = take_string(auth, "pam_service", "auth.pam_service", config.auth.pam_service, origin, who);
             !step) {
             return step;
+        }
+        if (has_key(auth, "pam_service") && !valid_pam_service_name(config.auth.pam_service)) {
+            return std::unexpected("auth.pam_service is not a valid PAM service name");
         }
         if (auto step = take_bool(auth, "reject_empty", "auth.reject_empty", config.auth.reject_empty, origin, who);
             !step) {
@@ -487,7 +498,12 @@ std::expected<void, std::string> apply_path(Config& config,
     if (!document) {
         return std::unexpected(document.error());
     }
-    return apply_document(config, origin, *document, who, file);
+    auto step = apply_document(config, origin, *document, who, file);
+    // Several files can be broken at once, so each error names its file.
+    if (!step && !step.error().starts_with(file.string())) {
+        return std::unexpected(file.string() + ": " + step.error());
+    }
+    return step;
 }
 
 void emit_bool(YAML::Emitter& out, const char* key, bool value)
@@ -553,6 +569,33 @@ std::expected<Loaded, std::string> load_config(const LoadRequest& request)
         }
     }
     return loaded;
+}
+
+Loaded load_config_or_fall_back(const LoadRequest& request, std::vector<std::string>& problems)
+{
+    auto loaded = load_config(request);
+    if (loaded) {
+        return *loaded;
+    }
+    LoadRequest system = request;
+    system.only_file.reset();
+    system.config_home.reset();
+    auto fallback = load_config(system);
+    if (fallback) {
+        problems.push_back(loaded.error() + "; using the system configuration");
+        return *fallback;
+    }
+    LoadRequest user = request;
+    user.only_file.reset();
+    user.config_dirs.clear();
+    auto own = load_config(user);
+    if (own) {
+        problems.push_back(fallback.error() + "; ignoring the system configuration");
+        return *own;
+    }
+    problems.push_back(fallback.error());
+    problems.push_back(own.error() + "; using compiled defaults");
+    return {};
 }
 
 LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
@@ -779,6 +822,71 @@ std::expected<std::string, std::string> sparse_overrides(const Config& desired, 
         return std::unexpected(doc.GetLastError());
     }
     return std::string(doc.c_str()) + "\n";
+}
+
+std::expected<void, std::string> write_config_snapshot(const Config& config, const std::filesystem::path& path)
+{
+    auto yaml = sparse_overrides(config, Config{});
+    if (!yaml) {
+        return std::unexpected(yaml.error());
+    }
+    const std::string body = yaml->empty() ? "version: 1\n" : *yaml;
+    const auto dir = path.parent_path();
+    std::error_code ec;
+    if (!dir.empty()) {
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            return std::unexpected(ec.message());
+        }
+    }
+    const auto pattern = (dir / (path.filename().string() + ".XXXXXX")).string();
+    std::string temporary = pattern;
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) {
+        return std::unexpected("cannot write " + path.string());
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    const auto written = write(fd, body.data(), body.size());
+    const bool synced = written == static_cast<ssize_t>(body.size()) && fsync(fd) == 0;
+    if (close(fd) != 0 || !synced) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    // Two files that each load can merge into one that the locker refuses, for
+    // example because of its size. Find out now, not when the screen locks.
+    LoadRequest check;
+    check.only_file = temporary;
+    if (auto readable = load_config(check); !readable) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("the merged configuration cannot be used: " + readable.error());
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    return {};
+}
+
+std::vector<std::string> ineffective_keys(const Config& config)
+{
+    const Config defaults;
+    std::vector<std::string> keys;
+    const auto check = [&keys](const char* key, bool changed) {
+        if (changed) {
+            keys.emplace_back(key);
+        }
+    };
+    check("idle.timeout_sec", config.idle.timeout_sec != defaults.idle.timeout_sec);
+    check("dbus.claim_screensaver", config.dbus.claim_screensaver != defaults.dbus.claim_screensaver);
+    check("ui.reveal", config.ui.reveal != defaults.ui.reveal);
+    check("ui.intro", config.ui.intro != defaults.ui.intro);
+    check("ui.cursor_hide_ms", config.ui.cursor_hide_ms != defaults.ui.cursor_hide_ms);
+    return keys;
 }
 
 std::string print_config(const Loaded& loaded, bool show_origin)

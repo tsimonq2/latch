@@ -7,6 +7,7 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 class QTabWidget;
@@ -31,10 +32,15 @@ public:
     std::expected<void, std::string> save(const std::filesystem::path& config_home) const;
 
 private:
-    SettingsModel(Config desired, Config baseline);
+    SettingsModel(Config desired, Config baseline, std::optional<std::filesystem::path> only_file);
     Config desired_;
     Config baseline_;
+    std::optional<std::filesystem::path> only_file_;
 };
+
+// Empty when the daemon applied the saved config or is not running.
+// Otherwise a message that the file was saved but not applied.
+std::string settings_reload_message();
 
 class SettingsWindow : public QWidget {
 public:

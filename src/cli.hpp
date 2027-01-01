@@ -19,6 +19,7 @@ struct Invocation {
     bool require_lock = false;
     std::optional<std::filesystem::path> config;
     int ready_fd = -1;
+    int unlock_fd = -1;
     std::string pam_service;
     std::string error;
 };

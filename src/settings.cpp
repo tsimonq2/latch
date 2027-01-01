@@ -1,5 +1,6 @@
 #include "settings.hpp"
 
+#include "auth.hpp"
 #include "contrast.hpp"
 #include "control.hpp"
 #include "lock_view.hpp"
@@ -18,6 +19,8 @@
 #include <QVBoxLayout>
 
 #include <fstream>
+#include <filesystem>
+#include <system_error>
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -99,6 +102,51 @@ bool* bool_field(Config& config, std::string_view key)
     return nullptr;
 }
 
+// The file that a save must replace, so that a symlink keeps pointing at it.
+std::filesystem::path save_target(std::filesystem::path path)
+{
+    std::error_code existing;
+    if (auto target = std::filesystem::canonical(path, existing); !existing) {
+        return target;
+    }
+    // The target does not exist yet. Follow the links by hand. A ".." must
+    // stay in the path, because it follows the directory a link points to.
+    for (int hop = 0; hop < 40; ++hop) {
+        std::error_code ec;
+        if (!std::filesystem::is_symlink(path, ec) || ec) {
+            return path;
+        }
+        auto next = std::filesystem::read_symlink(path, ec);
+        if (ec) {
+            return path;
+        }
+        if (next.is_relative()) {
+            next = path.parent_path() / next;
+        }
+        path = std::move(next);
+    }
+    return path;
+}
+
+// A saved file that the loader refuses would stop the next lock. Find out
+// before the file that works is replaced.
+std::expected<void, std::string> replace_with_loadable(const std::string& temporary, const std::filesystem::path& path)
+{
+    std::error_code ec;
+    LoadRequest check;
+    check.only_file = temporary;
+    if (auto readable = load_config(check); !readable) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("the saved configuration cannot be used: " + readable.error());
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    return {};
+}
+
 QPushButton* color_button(const std::string& hex, QWidget* parent)
 {
     auto* button = new QPushButton(QString::fromStdString(hex), parent);
@@ -113,9 +161,10 @@ QPushButton* color_button(const std::string& hex, QWidget* parent)
 
 } // namespace
 
-SettingsModel::SettingsModel(Config desired, Config baseline)
+SettingsModel::SettingsModel(Config desired, Config baseline, std::optional<std::filesystem::path> only_file)
     : desired_(std::move(desired))
     , baseline_(std::move(baseline))
+    , only_file_(std::move(only_file))
 {
 }
 
@@ -125,12 +174,15 @@ std::expected<SettingsModel, std::string> SettingsModel::open(LoadRequest reques
     if (!effective) {
         return std::unexpected(effective.error());
     }
+    if (request.only_file) {
+        return SettingsModel(effective->config, Config{}, request.only_file);
+    }
     request.config_home.reset();
     auto base = load_config(request);
     if (!base) {
         return std::unexpected(base.error());
     }
-    return SettingsModel(effective->config, base->config);
+    return SettingsModel(effective->config, base->config, std::nullopt);
 }
 
 Config& SettingsModel::desired()
@@ -185,12 +237,48 @@ void SettingsModel::restore_system()
 
 std::expected<void, std::string> SettingsModel::save(const std::filesystem::path& config_home) const
 {
-    if (!config_home.is_absolute()) {
-        return std::unexpected("config home must be absolute");
+    if (!valid_pam_service_name(desired_.auth.pam_service)) {
+        return std::unexpected("auth.pam_service is not a valid PAM service name");
+    }
+    if (desired_.auth.fail_delay_ms < 0 || desired_.auth.fail_delay_ms > 10000) {
+        return std::unexpected("auth.fail_delay_ms must be between 0 and 10000");
     }
     const auto yaml = sparse_overrides(desired_, baseline_);
     if (!yaml) {
         return std::unexpected(yaml.error());
+    }
+    if (only_file_) {
+        const auto path = save_target(*only_file_);
+        const auto dir = path.parent_path();
+        std::error_code ec;
+        if (!dir.empty()) {
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                return std::unexpected(ec.message());
+            }
+        }
+        const std::string body = yaml->empty() ? "version: 1\n" : *yaml;
+        const auto pattern = (dir / (path.filename().string() + ".XXXXXX")).string();
+        std::string temporary = pattern;
+        const int fd = mkstemp(temporary.data());
+        if (fd < 0) {
+            return std::unexpected("cannot write " + path.string());
+        }
+        if (fchmod(fd, 0600) != 0) {
+            close(fd);
+            std::filesystem::remove(temporary, ec);
+            return std::unexpected("cannot write " + path.string());
+        }
+        const auto written = write(fd, body.data(), body.size());
+        const bool synced = written == static_cast<ssize_t>(body.size()) && fsync(fd) == 0;
+        if (close(fd) != 0 || !synced) {
+            std::filesystem::remove(temporary, ec);
+            return std::unexpected("cannot write " + path.string());
+        }
+        return replace_with_loadable(temporary, path);
+    }
+    if (!config_home.is_absolute()) {
+        return std::unexpected("config home must be absolute");
     }
     const auto dir = config_home / "latch";
     std::error_code ec;
@@ -199,9 +287,12 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         return std::unexpected(ec.message());
     }
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
-    const auto path = dir / "config.yaml";
+    const auto path = save_target(dir / "config.yaml");
     if (yaml->empty()) {
         std::filesystem::remove(path, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return std::unexpected(ec.message());
+        }
         return {};
     }
     const auto pattern = (dir / "config.yaml.XXXXXX").string();
@@ -221,12 +312,7 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         std::filesystem::remove(temporary, ec);
         return std::unexpected("cannot write " + path.string());
     }
-    std::filesystem::rename(temporary, path, ec);
-    if (ec) {
-        std::filesystem::remove(temporary, ec);
-        return std::unexpected("cannot write " + path.string());
-    }
-    return {};
+    return replace_with_loadable(temporary, path);
 }
 
 SettingsWindow::SettingsWindow(SettingsModel model, std::filesystem::path config_home, QWidget* parent)
@@ -260,14 +346,31 @@ void SettingsWindow::refresh()
     }
 }
 
+std::string settings_reload_message()
+{
+    std::string reply;
+    if (!ask_daemon("reload", reply)) {
+        return {};
+    }
+    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+        reply.pop_back();
+    }
+    if (reply.rfind("ERR", 0) == 0) {
+        return "Saved, but the running daemon did not apply the new settings.";
+    }
+    return {};
+}
+
 void SettingsWindow::save()
 {
     if (auto wrote = model_.save(home_); !wrote) {
         QMessageBox::warning(this, QStringLiteral("Latch Settings"), QString::fromStdString(wrote.error()));
         return;
     }
-    std::string reply;
-    (void)ask_daemon("reload", reply);
+    const auto reload = settings_reload_message();
+    if (!reload.empty()) {
+        QMessageBox::warning(this, QStringLiteral("Latch Settings"), QString::fromStdString(reload));
+    }
 }
 
 void SettingsWindow::build()

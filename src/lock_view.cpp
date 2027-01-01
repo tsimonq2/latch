@@ -61,14 +61,12 @@ LockView::LockView(QWidget* parent)
     date_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     other_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     other_->setWordWrap(true);
-    fail_->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+    fail_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    fail_->setWordWrap(true);
     field_->setEchoMode(QLineEdit::Password);
     field_->setAccessibleName(QStringLiteral("Password"));
     field_->setClearButtonEnabled(false);
     field_->setFrame(false);
-    auto* effect = new QGraphicsOpacityEffect(column_);
-    effect->setOpacity(1);
-    column_->setGraphicsEffect(effect);
     apply(Config{}, true);
 }
 
@@ -80,7 +78,8 @@ void LockView::apply(const Config& config, bool show_field)
     set_clock(strftime_now(config.ui.clock_format, now), strftime_now(config.ui.date_format, now));
     field_->setPlaceholderText(QString::fromStdString(config.ui.prompt));
     other_->setText(QString::fromStdString(config.ui.other_output_text));
-    fail_->setText(failed_ ? QString::fromStdString(config.ui.fail_text) : QString());
+    fail_->setText(failed_ ? QString::fromStdString(fail_detail_.empty() ? config.ui.fail_text : fail_detail_)
+                           : QString());
     field_->setVisible(show_field_);
     other_->setVisible(!show_field_);
     restyle();
@@ -106,11 +105,14 @@ void LockView::set_typed(int count)
     }
 }
 
-void LockView::set_failed(bool failed)
+void LockView::set_failed(bool failed, std::string_view detail)
 {
     failed_ = failed;
-    fail_->setText(failed ? QString::fromStdString(config_.ui.fail_text) : QString());
+    fail_detail_ = std::string(detail);
+    const std::string& text = fail_detail_.empty() ? config_.ui.fail_text : fail_detail_;
+    fail_->setText(failed ? QString::fromStdString(text) : QString());
     restyle();
+    relayout();
 }
 
 void LockView::set_checking(bool checking)
@@ -134,10 +136,20 @@ void LockView::set_focused(bool focused)
 
 void LockView::set_column_opacity(qreal opacity)
 {
-    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
-    if (effect) {
-        effect->setOpacity(opacity);
+    // A QGraphicsOpacityEffect at full opacity makes QWidget::render() paint
+    // the column at twice its offset. Attach the effect only while fading.
+    if (opacity >= 0.999) {
+        if (column_->graphicsEffect() != nullptr) {
+            column_->setGraphicsEffect(nullptr);
+        }
+        return;
     }
+    auto* effect = qobject_cast<QGraphicsOpacityEffect*>(column_->graphicsEffect());
+    if (effect == nullptr) {
+        effect = new QGraphicsOpacityEffect(column_);
+        column_->setGraphicsEffect(effect);
+    }
+    effect->setOpacity(std::clamp(opacity, 0.0, 1.0));
 }
 
 QLineEdit* LockView::password_field() const
@@ -196,25 +208,63 @@ void LockView::apply_fonts()
 
 void LockView::relayout()
 {
-    const int width = this->width();
-    const int height = this->height();
-    const int column_width = std::min(420, std::max(120, width - 48));
-    const int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
+    const int width = std::max(1, this->width());
+    const int height = std::max(1, this->height());
+    int column_width = width;
+    if (width > 48) {
+        column_width = std::min(420, width - 48);
+    }
+    column_width = std::clamp(column_width, 1, width);
+
+    int clock_px = std::clamp(static_cast<int>(height * 0.08), 56, 88);
     constexpr int date_px = 16;
-    constexpr int field_h = 44;
-    constexpr int fail_h = 20;
-    const int column_height = clock_px + 8 + date_px + 36 + field_h + 8 + fail_h;
+    int field_h = 44;
+    constexpr int caps_h = 18;
+    constexpr int caps_gap = 24;
+    const int caps_top = std::max(0, height - caps_gap - caps_h);
+    if (field_h > height) {
+        field_h = height;
+    }
+
+    const int full_above = clock_px + 8 + date_px + 36;
+    const bool show_clock = height >= full_above + field_h + caps_gap + caps_h;
+    clock_->setVisible(show_clock);
+    date_->setVisible(show_clock);
+    if (!show_clock) {
+        clock_px = 0;
+    }
+    const int field_y = show_clock ? full_above : 0;
+
+    int fail_h = 0;
+    if (!fail_->text().isEmpty()) {
+        fail_->setGeometry(0, 0, column_width, 20);
+        fail_h = std::max(20, fail_->heightForWidth(column_width));
+    }
+
+    // Center without the message, so that the field stays where it is when one
+    // appears. Move up only when the message does not fit below the field.
+    const int block_h = field_y + field_h;
+    int y = std::max(0, (std::min(height, caps_top) - block_h) / 2);
+    if (y + field_y + field_h > height) {
+        y = std::max(0, height - field_y - field_h);
+    }
+    if (fail_h > 0) {
+        const int missing = 8 + fail_h - (caps_top - (y + block_h));
+        y = std::max(0, y - std::max(0, missing));
+    }
+    const int fail_top = y + field_y + field_h + 8;
+    if (fail_h > 0) {
+        fail_h = std::max(0, std::min(fail_h, caps_top - fail_top));
+    }
+    const int column_height = field_y + field_h + (fail_h > 0 ? 8 + fail_h : 0);
     const int x = std::max(0, (width - column_width) / 2);
-    int y = static_cast<int>(height * 0.46) - column_height / 2;
-    y = std::max(24, y);
-    column_->setGeometry(x, y, column_width, column_height);
+    column_->setGeometry(x, y, column_width, std::max(field_h, column_height));
     clock_->setGeometry(0, 0, column_width, clock_px);
-    date_->setGeometry(0, clock_px + 8, column_width, date_px);
-    const int field_y = clock_px + 8 + date_px + 36;
+    date_->setGeometry(0, show_clock ? clock_px + 8 : 0, column_width, show_clock ? date_px : 0);
     field_->setGeometry(0, field_y, column_width, field_h);
     other_->setGeometry(0, field_y, column_width, field_h);
     fail_->setGeometry(0, field_y + field_h + 8, column_width, fail_h);
-    caps_->setGeometry(x, std::max(0, height - 24 - 18), column_width, 18);
+    caps_->setGeometry(x, caps_top, column_width, caps_h);
     apply_fonts();
 }
 
@@ -287,7 +337,7 @@ void render_lock_frame(const Config& config, const PaintRequest& request, uint8_
     view.apply(config, request.show_field);
     view.set_typed(request.typed);
     view.set_focused(request.focused);
-    view.set_failed(request.failed);
+    view.set_failed(request.failed, request.fail_message);
     view.set_checking(request.checking);
     view.set_caps_lock(request.caps_lock);
     view.set_column_opacity(1);

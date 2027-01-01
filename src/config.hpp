@@ -94,6 +94,11 @@ struct ResolvedOutput {
 
 std::expected<Loaded, std::string> load_config(const LoadRequest& request);
 
+// For locking: a broken user file falls back to the system files, and broken
+// system files fall back to the compiled defaults. Each problem is reported.
+// A request for one explicit file has no fallback; use load_config for that.
+Loaded load_config_or_fall_back(const LoadRequest& request, std::vector<std::string>& problems);
+
 // XDG_CONFIG_HOME and XDG_CONFIG_DIRS. Relative values are ignored.
 LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
                              std::string_view config_home,
@@ -105,7 +110,14 @@ LoadRequest request_from_xdg(std::optional<std::filesystem::path> only_file,
 // The baseline is the next-lower layer (system over defaults, with no user file).
 std::expected<std::string, std::string> sparse_overrides(const Config& desired, const Config& baseline);
 
+// Write a complete validated config for a daemon child. Mode 0600.
+std::expected<void, std::string> write_config_snapshot(const Config& config, const std::filesystem::path& path);
+
 std::string print_config(const Loaded& loaded, bool show_origin);
+
+// Keys that a file changes from the default although latch does not act on
+// them.
+std::vector<std::string> ineffective_keys(const Config& config);
 
 ResolvedOutput resolve_output(const Config& config, std::string_view output_name, bool keyboard_focused);
 

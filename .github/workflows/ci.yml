@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}, ${{ matrix.build }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [ubuntu-devel, debian-unstable, debian-testing]
+        build: [debug, release, sanitizers]
+        include:
+          - name: ubuntu-devel
+            image: ubuntu:devel
+          - name: debian-unstable
+            image: debian:unstable
+          - name: debian-testing
+            image: debian:testing
+          - build: debug
+            options: -DCMAKE_BUILD_TYPE=Debug
+          - build: release
+            options: -DCMAKE_BUILD_TYPE=Release
+          - build: sanitizers
+            options: -DCMAKE_BUILD_TYPE=Debug -DLATCH_SANITIZERS=ON
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install packages
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git cmake make g++-16 gcc-16 pkg-config scdoc \
+            qt6-base-dev libyaml-cpp-dev libpam0g-dev libsystemd-dev systemd-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev xkb-data fonts-dejavu-core \
+            libpam-wrapper dbus-daemon dbus-bin python3 python3-dbus python3-gi python3-pil \
+            sway grim wtype procps
+      - uses: actions/checkout@v4
+      - name: Build
+        # Root ignores file permissions, and some tests depend on them.
+        run: |
+          useradd --create-home tester
+          chown -R tester: .
+          cat >/usr/local/bin/as-tester <<'SCRIPT'
+          #!/bin/sh
+          exec runuser -u tester -- env HOME=/home/tester CC=gcc-16 CXX=g++-16 "$@"
+          SCRIPT
+          chmod +x /usr/local/bin/as-tester
+          as-tester cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DLATCH_WARNINGS_AS_ERRORS=ON ${{ matrix.options }}
+          as-tester cmake --build build -j"$(nproc)"
+      - name: Test
+        # install_layout checks a staged install, and the sway tests check the
+        # lock screen of the built program.
+        run: |
+          test "$(./build/latch --version)" = "0.0.1"
+          as-tester ctest --test-dir build --output-on-failure | tee ctest.log
+          ! grep -E "Skipped|not installed" ctest.log
+        shell: bash
+      - name: Staged install
+        run: |
+          as-tester env DESTDIR="$PWD/stage" cmake --install build
+          test -x stage/usr/bin/latch
+          test -f stage/etc/pam.d/latch
+          test -f stage/etc/xdg/latch/config.yaml
+          test -f stage/etc/xdg/autostart/io.github.tsimonq2.latch.desktop
+          test -f stage/usr/lib/systemd/user/latch.service
+          grep -Fx 'ExecStart="/usr/bin/latch" daemon' stage/usr/lib/systemd/user/latch.service

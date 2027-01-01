@@ -1,5 +1,7 @@
 #include "cli.hpp"
 
+#include "auth.hpp"
+
 #include <cstdlib>
 #include <string>
 
@@ -75,12 +77,28 @@ Invocation parse_invocation(int argc, char** argv)
                 return parsed;
             }
             parsed.ready_fd = static_cast<int>(number);
+        } else if (arg == "--unlock-fd") {
+            const char* value = need_value("--unlock-fd");
+            if (value == nullptr) {
+                return parsed;
+            }
+            char* end = nullptr;
+            const long number = std::strtol(value, &end, 10);
+            if (end == value || *end != '\0' || number < 3 || number > 1024) {
+                parsed.error = "unlock fd must be an integer >= 3";
+                return parsed;
+            }
+            parsed.unlock_fd = static_cast<int>(number);
         } else if (arg == "--pam-service") {
             const char* value = need_value("--pam-service");
             if (value == nullptr) {
                 return parsed;
             }
             parsed.pam_service = value;
+            if (!latch::valid_pam_service_name(parsed.pam_service)) {
+                parsed.error = "pam service is not a valid name";
+                return parsed;
+            }
         } else if (!arg.empty() && arg[0] != '-') {
             if (saw_command || !is_command(arg)) {
                 parsed.error = "unknown command " + arg;

@@ -1,3 +1,5 @@
 # Latch checks the password of the person at the keyboard.
+# This file uses Debian-family @include rules for common-auth and common-account.
+# Other PAM stacks need an equivalent service file.
 @include common-auth
 @include common-account
