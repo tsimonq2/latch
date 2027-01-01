@@ -1,4 +1,4 @@
-latch(5)
+latch(5) ["latch 0.0.1" "latch 0.0.1"]
 
 # NAME
 
