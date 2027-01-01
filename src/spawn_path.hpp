@@ -22,13 +22,23 @@ inline std::string executable_file(std::string path)
     return path;
 }
 
+// True when path names the file that this process is running.
+inline bool is_running_executable(const std::string& path)
+{
+    struct stat named {};
+    struct stat running {};
+    return stat(path.c_str(), &named) == 0 && stat("/proc/self/exe", &running) == 0 &&
+           named.st_dev == running.st_dev && named.st_ino == running.st_ino;
+}
+
 // Resolve what /proc/self/exe names. After an upgrade it ends in " (deleted)";
 // the replacement at the original path is used when it is still executable. A
-// file that really has such a name is used as it is.
+// file that really has such a name is used as it is, even when a neighbour
+// has the name without the suffix.
 inline std::string usable_exe_path(std::string path)
 {
     constexpr std::string_view kDeleted = " (deleted)";
-    if (path.ends_with(kDeleted) && executable_file(path).empty()) {
+    if (path.ends_with(kDeleted) && !is_running_executable(path)) {
         path.resize(path.size() - kDeleted.size());
     }
     return executable_file(std::move(path));
