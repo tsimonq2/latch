@@ -498,7 +498,12 @@ std::expected<void, std::string> apply_path(Config& config,
     if (!document) {
         return std::unexpected(document.error());
     }
-    return apply_document(config, origin, *document, who, file);
+    auto step = apply_document(config, origin, *document, who, file);
+    // Several files can be broken at once, so each error names its file.
+    if (!step && !step.error().starts_with(file.string())) {
+        return std::unexpected(file.string() + ": " + step.error());
+    }
+    return step;
 }
 
 void emit_bool(YAML::Emitter& out, const char* key, bool value)
@@ -583,12 +588,13 @@ Loaded load_config_or_fall_back(const LoadRequest& request, std::vector<std::str
     LoadRequest user = request;
     user.only_file.reset();
     user.config_dirs.clear();
-    if (auto own = load_config(user)) {
+    auto own = load_config(user);
+    if (own) {
         problems.push_back(fallback.error() + "; ignoring the system configuration");
         return *own;
     }
-    problems.push_back(loaded.error());
-    problems.push_back(fallback.error() + "; using compiled defaults");
+    problems.push_back(fallback.error());
+    problems.push_back(own.error() + "; using compiled defaults");
     return {};
 }
 

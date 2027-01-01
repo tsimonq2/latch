@@ -234,6 +234,19 @@ void test_fallback(const fs::path& root)
     CHECK(loaded.config.auth.pam_service == "latch");
     CHECK(problems.size() == 2);
 
+    // Both files are broken, each in its own way, and both are named.
+    write_file(system, "version: 9\n");
+    problems.clear();
+    loaded = latch::load_config_or_fall_back(request, problems);
+    CHECK(loaded.config.ui.prompt == "Password");
+    std::string all;
+    for (const auto& problem : problems) {
+        all += problem + "\n";
+    }
+    CHECK(all.find(system.string() + ": unsupported config version") != std::string::npos);
+    CHECK(all.find(user.string() + ": ui has unknown key nope") != std::string::npos);
+    write_file(system, broken);
+
     write_file(user, "version: 1\nui:\n  prompt: Mine\n");
     problems.clear();
     loaded = latch::load_config_or_fall_back(request, problems);
