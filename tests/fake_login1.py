@@ -53,6 +53,10 @@ class Session(dbus.service.Object):
 
     @dbus.service.method("org.freedesktop.login1.Session", in_signature="b", out_signature="")
     def SetLockedHint(self, locked):
+        path = os.environ.get("LATCH_HINT_FILE")
+        if path:
+            with open(path, "a", encoding="utf-8") as out:
+                out.write("1\n" if locked else "0\n")
         delay = float(os.environ.get("LATCH_HINT_DELAY", "0"))
         if delay > 0:
             time.sleep(delay)

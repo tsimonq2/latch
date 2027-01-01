@@ -19,6 +19,8 @@ export LATCH_DISPLAY_PATH=/org/freedesktop/login1/session/_1
 export LATCH_DISPLAY_PATH_FILE="$root/display-path"
 printf '%s\n' "$LATCH_DISPLAY_PATH" >"$LATCH_DISPLAY_PATH_FILE"
 
+export LATCH_HINT_DELAY=3
+export LATCH_HINT_FILE="$root/hints"
 python3 "$(dirname "$0")/fake_login1.py" >"$root/login1.log" 2>&1 &
 pids="$pids $!"
 i=0
@@ -39,7 +41,8 @@ unset LATCH_EXPECT_SESSION
 "$test_bin"
 
 printf '%s\n' /org/freedesktop/login1/session/_1 >"$LATCH_DISPLAY_PATH_FILE"
-export LATCH_HINT_DELAY=3
+: >"$LATCH_HINT_FILE"
+export LATCH_CHECK_HINT=1
 "$test_bin"
 
 echo "logind display fallback ok"
