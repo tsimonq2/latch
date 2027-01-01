@@ -8,7 +8,7 @@ Configuration is YAML under the XDG base directory rules: the system file is the
 
 The compositor must offer `ext-session-lock-v1`. The test suite runs latch on headless sway. Other compositors with that protocol should work, but are not tested here. Without the protocol, latch exits with status 3 and does not lock.
 
-The build requires GCC 16 or newer, CMake 3.24, and `scdoc`. It uses Qt 6 (Widgets and DBus), yaml-cpp, PAM, Wayland, and xkbcommon, and libsystemd when it is present. On Debian unstable or a current Ubuntu development release:
+The build requires GCC 16 or newer, CMake 3.30 or newer, and `scdoc`. It uses Qt 6 (Widgets and DBus), yaml-cpp, PAM, Wayland, and xkbcommon, and libsystemd when it is present. On Debian unstable or a current Ubuntu development release:
 
 ```
 apt install g++-16 cmake make pkg-config scdoc qt6-base-dev libyaml-cpp-dev \

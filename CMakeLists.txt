@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.24)
+# The first version that knows how to ask GCC for C++26.
+cmake_minimum_required(VERSION 3.30)
 project(latch VERSION 0.0.1 LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
@@ -8,6 +9,8 @@ endif()
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# latch has no C++ modules, and CMake 3.28 and newer would look for them.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(LATCH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(LATCH_SANITIZERS "Build with address and undefined sanitizers" OFF)
@@ -194,6 +197,7 @@ if(TARGET PkgConfig::SYSTEMD)
 endif()
 latch_warnings(latch)
 
+add_test(NAME cmake_version COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake_version.sh ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME cli_version COMMAND latch --version)
 set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "0\\.0\\.1")
 add_test(NAME cli_config COMMAND latch --print-config)
