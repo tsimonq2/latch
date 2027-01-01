@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # logind's Unlock signal: ignored by default, and forwarded to the running
 # locker when honor_unlock_signal is set. No second locker may start.
 # Usage: unlock_signal.sh DAEMON_DRIVER LATCH

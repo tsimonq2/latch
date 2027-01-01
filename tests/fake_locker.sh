@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Fake locker for runtime_lock_test. Modes: ready, hang, exit, crash,
 # crash-fail, crash-exit0, hang-replace, hang-then-ready, hang-ignore-term,
 # ready-late.

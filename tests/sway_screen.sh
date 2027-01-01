@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Real locker on headless sway: the column is centred at scale 1 and 2, a wrong
 # password keeps the session locked, and the right one unlocks it.
 # Usage: sway_screen.sh LATCH [LD_PRELOAD PAM_MATRIX]

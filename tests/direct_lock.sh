@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # latch lock must not report success unless the daemon said the screen is
 # covered. With no compositor, a direct lock attempt exits 5, which shows that
 # the fallback ran. Usage: direct_lock.sh LATCH

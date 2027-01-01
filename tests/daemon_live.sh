@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Exercises the daemon socket without a compositor. The lock child exits
 # immediately, and the daemon must not treat that as a covered screen.
 set -eu

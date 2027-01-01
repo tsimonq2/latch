@@ -49,3 +49,7 @@ On LXQt, set the Wayland lock command to `latch`. `latch settings` edits the use
 Report a vulnerability by mail to Simon Quigley <simon@tsimonq2.net> instead of in a public issue.
 
 This repository is the upstream project. Distribution packages are maintained separately.
+
+## License
+
+latch is free software under the GNU General Public License, version 3 or later (`GPL-3.0-or-later`). See `COPYING`.

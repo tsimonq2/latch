@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Locker exits before ready during PrepareForSleep: retry, then release.
 set -eu
 latch=$1

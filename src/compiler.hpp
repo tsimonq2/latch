@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Simon Quigley
+
 #pragma once
 
 // latch is written for GCC 16's C++26 mode. Older GCC is missing pieces of

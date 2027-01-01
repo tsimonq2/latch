@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # The first version that knows how to ask GCC for C++26.
 cmake_minimum_required(VERSION 3.30)
 project(latch VERSION 0.0.1 LANGUAGES CXX)

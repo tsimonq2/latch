@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Real locker on headless sway. A second locker must be refused with a clear
 # message while the first keeps the session. Usage: sway_lock.sh LATCH
 set -eu

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Simon Quigley
+
 #include "auth.hpp"
 #include "cli.hpp"
 #include "config.hpp"

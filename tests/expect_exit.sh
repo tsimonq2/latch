@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Requires one exit code and one message, so that an unrelated failure cannot
 # pass for the intended one. Usage: expect_exit.sh CODE MESSAGE COMMAND...
 set -u

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # One non-interactive pass: warnings, tests, sanitizers, then gcov.
 # Uses cmake, make, g++, and gcov. Honors PATH, PKG_CONFIG_PATH, and
 # CMAKE_PREFIX_PATH when the build dependencies are not on the default prefix.

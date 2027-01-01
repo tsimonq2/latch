@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # The build asks for C++26, and CMake 3.30 is the first version that can pass
 # that on to GCC. The README must name the version that the build requires.
 # Usage: cmake_version.sh SOURCE_DIR

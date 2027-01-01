@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Simon Quigley
+
 # Staged install checks. The directories are the raw configured values, so a
 # relative one must follow --prefix and an absolute one must not.
 # Usage: install_layout.sh BUILD_DIR PREFIX SYSCONFDIR UNITDIR UNITDIR_CHOSEN BINDIR SOURCE_DIR
