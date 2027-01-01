@@ -128,6 +128,25 @@ std::filesystem::path save_target(std::filesystem::path path)
     return path;
 }
 
+// A saved file that the loader refuses would stop the next lock. Find out
+// before the file that works is replaced.
+std::expected<void, std::string> replace_with_loadable(const std::string& temporary, const std::filesystem::path& path)
+{
+    std::error_code ec;
+    LoadRequest check;
+    check.only_file = temporary;
+    if (auto readable = load_config(check); !readable) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("the saved configuration cannot be used: " + readable.error());
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return std::unexpected("cannot write " + path.string());
+    }
+    return {};
+}
+
 QPushButton* color_button(const std::string& hex, QWidget* parent)
 {
     auto* button = new QPushButton(QString::fromStdString(hex), parent);
@@ -256,12 +275,7 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
             std::filesystem::remove(temporary, ec);
             return std::unexpected("cannot write " + path.string());
         }
-        std::filesystem::rename(temporary, path, ec);
-        if (ec) {
-            std::filesystem::remove(temporary, ec);
-            return std::unexpected("cannot write " + path.string());
-        }
-        return {};
+        return replace_with_loadable(temporary, path);
     }
     if (!config_home.is_absolute()) {
         return std::unexpected("config home must be absolute");
@@ -298,12 +312,7 @@ std::expected<void, std::string> SettingsModel::save(const std::filesystem::path
         std::filesystem::remove(temporary, ec);
         return std::unexpected("cannot write " + path.string());
     }
-    std::filesystem::rename(temporary, path, ec);
-    if (ec) {
-        std::filesystem::remove(temporary, ec);
-        return std::unexpected("cannot write " + path.string());
-    }
-    return {};
+    return replace_with_loadable(temporary, path);
 }
 
 SettingsWindow::SettingsWindow(SettingsModel model, std::filesystem::path config_home, QWidget* parent)

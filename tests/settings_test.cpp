@@ -201,6 +201,45 @@ int main(int argc, char** argv)
     }
 
     {
+        // Values that each fit can add up to a file that the loader refuses.
+        // Saving it must fail and leave the file that works.
+        const auto read = [](const fs::path& path) {
+            std::ifstream in(path);
+            return std::string((std::istreambuf_iterator<char>(in)), {});
+        };
+        const auto leftovers = [](const fs::path& dir) {
+            return std::distance(fs::directory_iterator(dir), fs::directory_iterator());
+        };
+        const auto big = root / "big";
+        const auto big_file = big / "explicit.yaml";
+        write_file(big_file, "version: 1\nui:\n  prompt: \"Keep\"\n");
+        latch::LoadRequest big_only;
+        big_only.only_file = big_file;
+        auto big_model = latch::SettingsModel::open(big_only);
+        CHECK(big_model.has_value());
+        const std::string big_before = read(big_file);
+        big_model->desired().ui.prompt.assign(140000, 'a');
+        big_model->desired().ui.fail_text.assign(140000, 'b');
+        CHECK(!big_model->save({}).has_value());
+        CHECK(read(big_file) == big_before);
+        CHECK(leftovers(big) == 1);
+
+        const auto big_home = root / "big-home";
+        write_file(big_home / "latch" / "config.yaml", "version: 1\nui:\n  prompt: \"Keep\"\n");
+        latch::LoadRequest big_request;
+        big_request.config_home = big_home;
+        big_request.config_dirs = {system};
+        auto big_xdg = latch::SettingsModel::open(big_request);
+        CHECK(big_xdg.has_value());
+        const std::string xdg_kept = read(big_home / "latch" / "config.yaml");
+        big_xdg->desired().ui.prompt.assign(140000, 'a');
+        big_xdg->desired().ui.fail_text.assign(140000, 'b');
+        CHECK(!big_xdg->save(big_home).has_value());
+        CHECK(read(big_home / "latch" / "config.yaml") == xdg_kept);
+        CHECK(leftovers(big_home / "latch") == 1);
+    }
+
+    {
         const auto locked = root / "readonly";
         fs::create_directories(locked / "latch");
         write_file(locked / "latch" / "config.yaml", "version: 1\nui:\n  prompt: \"Stay\"\n");
