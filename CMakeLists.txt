@@ -311,6 +311,12 @@ target_include_directories(spawn_path_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/t
 latch_warnings(spawn_path_test)
 add_test(NAME spawn_path COMMAND spawn_path_test)
 
+add_executable(locker_record_test tests/locker_record_test.cpp)
+target_link_libraries(locker_record_test PRIVATE latch_compiler)
+target_include_directories(locker_record_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+latch_warnings(locker_record_test)
+add_test(NAME locker_record COMMAND locker_record_test)
+
 add_executable(cli_test tests/cli_test.cpp src/cli.cpp)
 target_link_libraries(cli_test PRIVATE latch_config latch_auth)
 target_include_directories(cli_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

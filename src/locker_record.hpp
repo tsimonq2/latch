@@ -1,11 +1,15 @@
 #pragma once
 
 #include "compiler.hpp"
+#include "unique_fd.hpp"
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -108,6 +112,37 @@ inline bool record_is_live(const LockerRecord& record)
     return same_process(record.pid, record.start);
 }
 
+// Held from the check of who owns the record until the change that follows, so
+// that no other process can change the record in between. The lock has a file of
+// its own that is never replaced, because the record itself is.
+class RecordLock {
+public:
+    explicit RecordLock(const std::filesystem::path& record)
+        : fd_(open((record.string() + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600))
+    {
+        while (fd_ && flock(fd_.get(), LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                fd_.reset();
+            }
+        }
+    }
+    ~RecordLock()
+    {
+        // A helper that PAM forks meanwhile shares this descriptor, so closing
+        // it here would not be enough.
+        if (fd_) {
+            (void)flock(fd_.get(), LOCK_UN);
+        }
+    }
+    RecordLock(const RecordLock&) = delete;
+    RecordLock& operator=(const RecordLock&) = delete;
+
+    explicit operator bool() const { return static_cast<bool>(fd_); }
+
+private:
+    UniqueFd fd_;
+};
+
 // Fails when the record names another live locker that covers a screen. Losing
 // that record would end its crash recovery.
 inline bool write_locker_record(pid_t pid, long long locked_at, bool covered = true)
@@ -117,10 +152,14 @@ inline bool write_locker_record(pid_t pid, long long locked_at, bool covered = t
     if (path.empty() || !start) {
         return false;
     }
+    (void)mkdir(path.parent_path().c_str(), 0700);
+    const RecordLock lock(path);
+    if (!lock) {
+        return false;
+    }
     if (const auto held = read_locker_record(); held && held->pid != pid && held->covered && record_is_live(*held)) {
         return false;
     }
-    (void)mkdir(path.parent_path().c_str(), 0700);
     std::string tmp = path.string() + ".XXXXXX";
     // mkstemp creates the file with mode 0600.
     const int fd = mkstemp(tmp.data());
@@ -153,6 +192,9 @@ inline bool locker_record_absent()
 // same runtime directory must not erase a record it does not own.
 inline void clear_locker_record(pid_t owner = getpid())
 {
+    // A record that stays behind after an unlock would lock the session again,
+    // so remove it even if the lock file cannot be used.
+    const RecordLock lock(locker_record_path());
     const auto record = read_locker_record();
     if (!record || record->pid != owner) {
         return;
