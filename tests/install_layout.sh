@@ -40,6 +40,11 @@ sysconf_for() {
     esac
 }
 
+# systemd splits the command at spaces and expands % in it.
+service_path() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g'
+}
+
 # check_script STAGE SYSCONF UNITDIR EXEC: what latch_install.cmake installs.
 check_script() {
     need "$1$2/pam.d/latch"
@@ -65,12 +70,23 @@ for to in "$prefix" "$other"; do
     if [ "$to" != "$prefix" ] && [ "$unitdir_chosen" != ON ]; then
         units=lib/systemd/user
     fi
-    check_script "$stage" "$(sysconf_for "$to" "$sysconfdir")" "$(under "$to" "$units")" "\"$bin/latch\""
+    check_script "$stage" "$(sysconf_for "$to" "$sysconfdir")" "$(under "$to" "$units")" "\"$(service_path "$bin/latch")\""
     # The manifest names every installed file and nothing else.
     tr -d '\r' <"$build/install_manifest.txt" | sed '/^$/d' | sort >"$root/manifest"
     (cd "$stage" && find . -type f | sed 's/^\.//' | sort) >"$root/installed"
     sed "s|^$stage||" "$root/manifest" | sort | diff - "$root/installed" >&2 || fail "the manifest does not match $to"
 done
+
+# A prefix with a percent sign. The unit doubles it, and the check must too.
+percent=$root/latch5%
+stage=$root/percent
+DESTDIR=$stage cmake --install "$build" --prefix "$percent" >/dev/null
+bin=$(under "$percent" "$bindir")
+units=$unitdir
+if [ "$unitdir_chosen" != ON ]; then
+    units=lib/systemd/user
+fi
+check_script "$stage" "$(sysconf_for "$percent" "$sysconfdir")" "$(under "$percent" "$units")" "\"$(service_path "$bin/latch")\""
 
 # Other configurations. Only the install script depends on them, so there is no
 # need to build. Usage: variant NAME CMAKE_ARGS...
